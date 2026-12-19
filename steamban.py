@@ -44,7 +44,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 API_BASE = "https://api.steampowered.com"
 STEAMID64_BASE = 76561197960265728
@@ -216,6 +216,7 @@ class Player:
     friend_count: Optional[int] = None
     error: Optional[str] = None
     matched: bool = False               # set by the ban-type filter after the scan
+    via_names: List[str] = field(default_factory=list)  # names for `via`, set after the scan
 
     def has(self, ban_type: str) -> bool:
         return BAN_TYPES[ban_type](self)
@@ -260,6 +261,7 @@ class Player:
             "friend_since": iso(self.friend_since),
             "ban_after_friendship": self.ban_after_friendship,
             "via": self.via,
+            "via_names": self.via_names,
             "friends_list": self.friends_list,
             "friend_count": self.friend_count,
             "error": self.error,
@@ -458,9 +460,25 @@ def match_line(label: str, ps: List[Player], bf: BanFilter) -> str:
     return f"  {label} {what}: {len(ps)} ({counts(ps, bf)})"
 
 
-def table(rows: List[Player], degree: int, st: Style, bf: BanFilter) -> str:
+def via_text(p: Player, players: Dict[str, Player], width: int = 44) -> str:
+    """'3: Alice, Bob +1' - how many of the target's friends link here, and who."""
+    names = [clean(players[s].name or s, 18) for s in p.via]
+    shown, text = [], ""
+    for n in names:
+        candidate = ", ".join(shown + [n])
+        if shown and len(f"{len(names)}: {candidate} +{len(names)}") > width:
+            break
+        shown.append(n)
+    text = f"{len(names)}: " + ", ".join(shown)
+    if len(shown) < len(names):
+        text += f" +{len(names) - len(shown)}"
+    return text
+
+
+def table(rows: List[Player], degree: int, st: Style, bf: BanFilter,
+          players: Optional[Dict[str, Player]] = None) -> str:
     headers = ["SteamID64", "Name", "VAC", "Game", "Trade", "Comm", "Last ban"]
-    headers += ["Friends since", "Ban after?"] if degree == 1 else ["Via"]
+    headers += ["Friends since", "Ban after?"] if degree == 1 else ["Via (target's friends)"]
     data = []
     for p in rows:
         r = [p.steamid, clean(p.name or "?", 24),
@@ -474,7 +492,7 @@ def table(rows: List[Player], degree: int, st: Style, bf: BanFilter) -> str:
             r += [iso(p.friend_since) or "-",
                   "-" if after is None else ("yes" if after else "no")]
         else:
-            r += [str(len(p.via))]
+            r += [via_text(p, players or {})]
         data.append(r)
     widths = [max(len(h), *(len(r[i]) for r in data)) for i, h in enumerate(headers)]
     out = ["  " + "  ".join(st.bold(h.ljust(w)) for h, w in zip(headers, widths))]
@@ -490,8 +508,30 @@ def table(rows: List[Player], degree: int, st: Style, bf: BanFilter) -> str:
     return "\n".join(out)
 
 
+def by_friend_section(players: Dict[str, Player], hits: List[Player],
+                      st: Style, bf: BanFilter) -> str:
+    """Group matching friends-of-friends under the target's friend(s) that link them."""
+    groups: Dict[str, List[Player]] = {}
+    for p in hits:
+        for src in p.via:
+            groups.setdefault(src, []).append(p)
+    what = "with bans" if bf.default else f"matching {bf.describe()}"
+    out = [st.bold(f"Friends-of-friends {what}, by source friend:")]
+    for src, fofs in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        f = players[src]
+        own = "" if not f.flagged else "  [" + ban_line(f, st).split(", last")[0] + "]"
+        total = f.friend_count or 0
+        pct = (f" ({len(fofs) / total:.0%} of their {total} friend{'s' if total != 1 else ''})"
+               if total else "")
+        out.append(f"  {clean(f.name or '?', 30)} ({f.steamid}): "
+                   f"{len(fofs)}{pct}{own}")
+        for p in sorted(fofs, key=sort_key):
+            out.append(f"      {p.steamid}  {clean(p.name or '?', 24):<24}  {ban_line(p, st)}")
+    return "\n".join(out)
+
+
 def report(players: Dict[str, Player], target_id: str, depth: int,
-           show_all: bool, st: Style, bf: BanFilter) -> str:
+           show_all: bool, st: Style, bf: BanFilter, by_friend: bool = False) -> str:
     t = players[target_id]
     title_suffix = "" if show_all else (" with bans" if bf.default
                                         else f" matching {bf.describe()}")
@@ -531,7 +571,9 @@ def report(players: Dict[str, Player], target_id: str, depth: int,
         rows = sorted(deg2 if show_all else hits, key=sort_key)
         if rows:
             lines += ["", st.bold("Friends-of-friends" + title_suffix + ":"),
-                      table(rows, 2, st, bf)]
+                      table(rows, 2, st, bf, players)]
+        if by_friend and hits:
+            lines += ["", by_friend_section(players, hits, st, bf)]
     return "\n".join(lines)
 
 
@@ -578,6 +620,7 @@ def to_csv(results, show_all: bool) -> str:
     for target_id, p in export_rows(results, show_all):
         d = p.to_dict()
         d["via"] = ";".join(d["via"])
+        d["via_names"] = ";".join(d["via_names"])
         w.writerow({"target_steamid": target_id, **d})
     return buf.getvalue()
 
@@ -611,6 +654,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="0 = target only, 1 = + friends (default), 2 = + friends of friends")
     ap.add_argument("-a", "--all", action="store_true",
                     help="list/export every account, not just matching ones")
+    ap.add_argument("-b", "--by-friend", action="store_true",
+                    help="depth 2: group matching friends-of-friends under the "
+                         "target's friend(s) that link them")
     fg = ap.add_argument_group("ban-type filters (combine freely; default: all types)")
     fg.add_argument("--vac", dest="types", action="append_const", const="vac",
                     help="VAC bans")
@@ -643,6 +689,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"error: can't read key file: {e}", file=sys.stderr)
         return 2
 
+    if args.by_friend and args.depth < 2:
+        print("note: --by-friend only applies at --depth 2", file=sys.stderr)
     bf = BanFilter(sorted(set(args.types or []), key=list(BAN_TYPES).index), args.match)
     st = Style(sys.stdout.isatty() and not args.no_color and "NO_COLOR" not in os.environ)
     print_report = "-" not in (args.json, args.csv)
@@ -662,6 +710,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             players = scan(api, value, args.depth, args.workers, args.quiet)
             for p in players.values():
                 p.matched = bf(p)
+                p.via_names = [players[s].name for s in p.via]
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             failed = True
@@ -674,7 +723,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if print_report:
             if len(results) > 1:
                 print()
-            print(report(players, value, args.depth, args.all, st, bf))
+            print(report(players, value, args.depth, args.all, st, bf, args.by_friend))
 
     try:
         if args.json:
