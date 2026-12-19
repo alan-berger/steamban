@@ -29,10 +29,13 @@ from __future__ import annotations
 
 import argparse
 import csv
+import html
 import io
 import json
 import os
+import posixpath
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -44,7 +47,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
-__version__ = "1.2.0"
+__version__ = "1.4.0"
 
 API_BASE = "https://api.steampowered.com"
 STEAMID64_BASE = 76561197960265728
@@ -217,6 +220,8 @@ class Player:
     error: Optional[str] = None
     matched: bool = False               # set by the ban-type filter after the scan
     via_names: List[str] = field(default_factory=list)  # names for `via`, set after the scan
+    mutuals: List[str] = field(default_factory=list)    # degree 1: other direct friends in their list
+    friends_raw: Optional[List[Tuple[str, Optional[int]]]] = None  # full fetched list (--db)
 
     def has(self, ban_type: str) -> bool:
         return BAN_TYPES[ban_type](self)
@@ -347,6 +352,7 @@ def scan(api: SteamAPI, target_id: str, depth: int, workers: int,
         else:
             target.friends_list = "public"
             target.friend_count = len(friends)
+            target.friends_raw = [(f["steamid"], f.get("friend_since")) for f in friends]
             for f in friends:
                 sid = f["steamid"]
                 if sid not in players:
@@ -381,6 +387,7 @@ def scan(api: SteamAPI, target_id: str, depth: int, workers: int,
                         p.friends_list = "private"
                         continue
                     p.friends_list, p.friend_count = "public", len(fl)
+                    p.friends_raw = [(f["steamid"], f.get("friend_since")) for f in fl]
                     for f in fl:
                         fid = f["steamid"]
                         existing = players.get(fid)
@@ -388,6 +395,8 @@ def scan(api: SteamAPI, target_id: str, depth: int, workers: int,
                             players[fid] = Player(fid, 2, via=[sid])
                         elif existing.degree == 2:
                             existing.via.append(sid)
+                        elif existing.degree == 1:
+                            p.mutuals.append(fid)
 
     ids = list(players)
     missing = [sid for sid in ids if sid not in summaries]
@@ -626,6 +635,1114 @@ def to_csv(results, show_all: bool) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# HTML reports (D3 network graph) and results index
+# --------------------------------------------------------------------------- #
+
+D3_CDN = "https://cdn.jsdelivr.net/npm/d3@7.9.2/dist/d3.min.js"
+D3_CDN_SRI = "sha384-LxfWGZyh6PaLjBRPf7NWiEYs9Mn0UQ6ZmqbLLZhxlOBBNWF2a2K0Pfc5efkrNnhQ"
+HTML_FORMAT = 1
+
+
+def short_bans(p: Player) -> str:
+    parts = []
+    if p.has("vac"):
+        parts.append(f"VAC x{max(p.vac_bans, 1)}")
+    if p.game_bans:
+        parts.append(f"Game x{p.game_bans}")
+    if p.has("trade"):
+        parts.append(f"Trade {p.economy_ban}")
+    if p.community_banned:
+        parts.append("Community")
+    return ", ".join(parts) or "none"
+
+
+def graph_node(p: Player) -> dict:
+    return {
+        "id": p.steamid,
+        "name": p.name,
+        "degree": p.degree,
+        "matched": p.matched,
+        "any_ban": p.flagged,
+        "vac": max(p.vac_bans, 1) if p.has("vac") else 0,
+        "game": p.game_bans,
+        "trade": p.economy_ban if p.has("trade") else None,
+        "community": p.community_banned,
+        "days": p.days_since_last_ban,
+        "last_ban": iso(p.last_ban_ts),
+        "friend_since": iso(p.friend_since),
+        "ban_after": p.ban_after_friendship,
+        "visibility": p.visibility,
+        "created": iso(p.created),
+        "friends_list": p.friends_list,
+        "friend_count": p.friend_count,
+    }
+
+
+def graph_data(players: Dict[str, Player], target_id: str, depth: int,
+               bf: BanFilter, show_all: bool) -> dict:
+    """Nodes: target, every direct friend, and friends-of-friends that match the
+    filter (all of them with --all). Links: target-friend, friend-friend
+    (mutual) and friend-fof."""
+    t = players[target_id]
+    include = {sid: p for sid, p in players.items()
+               if p.degree < 2 or p.matched or show_all}
+    links, mutual_pairs = [], set()
+    for sid, p in include.items():
+        if p.degree == 1:
+            links.append({"source": target_id, "target": sid, "kind": "friend"})
+            for m in p.mutuals:
+                if m in include:
+                    mutual_pairs.add(tuple(sorted((sid, m))))
+        elif p.degree == 2:
+            for v in p.via:
+                links.append({"source": v, "target": sid, "kind": "fof"})
+    links += [{"source": a, "target": b, "kind": "mutual"} for a, b in sorted(mutual_pairs)]
+    deg1 = [p for p in players.values() if p.degree == 1]
+    deg2 = [p for p in players.values() if p.degree == 2]
+    return {
+        "format": HTML_FORMAT,
+        "tool": f"steamban {__version__}",
+        "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "target_id": target_id,
+        "target_name": t.name,
+        "target_bans": short_bans(t),
+        "target_matched": t.matched,
+        "depth": depth,
+        "filter": {"types": bf.types, "match": bf.mode, "default": bf.default,
+                   "label": "all ban types" if bf.default else bf.describe()},
+        "show_all": show_all,
+        "summary": {
+            "friends_list": t.friends_list,
+            "friends": len(deg1),
+            "friends_matched": sum(1 for p in deg1 if p.matched),
+            "friends_public_lists": sum(1 for p in deg1 if p.friends_list == "public"),
+            "fof_total": len(deg2),
+            "fof_matched": sum(1 for p in deg2 if p.matched),
+        },
+        "nodes": [graph_node(p) for p in include.values()],
+        "links": links,
+    }
+
+
+def _json_for_html(obj) -> str:
+    # Safe to embed in <script type="application/json">: no '</script>' breakouts.
+    return (json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+            .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
+
+
+def _stat(value, label: str) -> str:
+    return (f'<div class="stat"><b>{html.escape(str(value))}</b>'
+            f'<span>{html.escape(label)}</span></div>')
+
+
+def _graph_page(title: str, header: str, data: dict, prefix: str,
+                d3_src: str, d3_sri: Optional[str]) -> str:
+    """Shared page shell: header HTML (already escaped) + graph, panel and table."""
+    e = html.escape
+    sri = f' integrity="{e(d3_sri)}" crossorigin="anonymous"' if d3_sri else ""
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="generator" content="{e(data['tool'])}">
+<title>{e(title)}</title>
+<link rel="stylesheet" href="{prefix}assets/steamban.css">
+</head>
+<body>
+<header class="top">
+{header}
+</header>
+<main class="layout">
+  <section class="graph-wrap" id="graph-wrap">
+    <div class="controls">
+      <span class="group" title="Ban types to highlight">
+        <label><input type="checkbox" id="type-vac"> <i class="dot vac"></i>VAC</label>
+        <label><input type="checkbox" id="type-game"> <i class="dot game"></i>Game</label>
+        <label><input type="checkbox" id="type-trade"> <i class="dot trade"></i>Trade</label>
+        <label><input type="checkbox" id="type-community"> <i class="dot community"></i>Community</label>
+      </span>
+      <span class="group">
+        <label title="Show accounts without a highlighted ban"><input type="checkbox" id="show-clean" checked> Unflagged</label>
+        <label><input type="checkbox" id="show-fof" checked> Friends-of-friends</label>
+        <label title="Links between the target's own friends"><input type="checkbox" id="show-mutual" checked> Mutual links</label>
+      </span>
+      <span class="group">
+        <input type="search" id="search" placeholder="Find name or SteamID64, Enter">
+        <button type="button" id="fit">Fit</button>
+        <button type="button" id="pause">Pause layout</button>
+      </span>
+    </div>
+    <canvas id="graph" aria-label="Friend network graph"></canvas>
+    <div id="tooltip" class="tooltip" hidden></div>
+    <div class="legend">
+      <span><i class="dot target"></i>{'Scanned account' if data.get('network') else 'Target'}</span>
+      <span><i class="dot vac"></i>VAC</span>
+      <span><i class="dot game"></i>Game</span>
+      <span><i class="dot trade"></i>Trade</span>
+      <span><i class="dot community"></i>Community</span>
+      <span><i class="dot otherban"></i>Other ban</span>
+      <span><i class="dot clean"></i>No ban</span>
+      <span><i class="dot ring"></i>Banned after friending</span>
+      <span class="muted">Large = {'scanned account' if data.get('network') else 'target'}, medium = friend, small = friend-of-friend</span>
+    </div>
+  </section>
+  <aside id="panel" class="panel"></aside>
+</main>
+<section class="table-wrap">
+  <h2 id="table-title">Matching accounts</h2>
+  <table id="accounts"><thead></thead><tbody></tbody></table>
+</section>
+<script type="application/json" id="steamban-data">{_json_for_html(data)}</script>
+<script src="{e(d3_src)}"{sri}></script>
+<script src="{prefix}assets/steamban-graph.js"></script>
+</body>
+</html>
+"""
+
+
+
+def render_report(data: dict, d3_src: str, d3_sri: Optional[str]) -> str:
+    e = html.escape
+    s = data["summary"]
+    name = data["target_name"] or "(no name)"
+    sid = data["target_id"]
+    stats = [_stat(data["target_bans"], "target bans")]
+    if data["depth"] >= 1:
+        if s["friends_list"] == "public":
+            stats += [_stat(s["friends"], "friends"),
+                      _stat(s["friends_matched"], "matching friends")]
+        else:
+            stats.append(_stat(s["friends_list"], "friends list"))
+    if data["depth"] >= 2 and s["friends_list"] == "public":
+        stats += [_stat(s["fof_matched"], f"matching of {s['fof_total']} friends-of-friends"),
+                  _stat(s["friends_public_lists"], "public friend lists")]
+    match_all = data["filter"]["match"] == "all" and len(data["filter"]["types"]) > 1
+    header = f"""  <a class="back" href="../index.html">&larr; All results</a>
+  <h1>{e(name)} <span class="sid">{e(sid)}</span></h1>
+  <p class="meta">
+    <a href="https://steamcommunity.com/profiles/{e(sid)}" target="_blank" rel="noopener noreferrer">Steam profile &#8599;</a>
+    &middot; scanned {e(data['generated'].replace('T', ' ').replace('Z', ' UTC'))}
+    &middot; depth {data['depth']}
+    &middot; filter: {e(data['filter']['label'])}{' (match all)' if match_all else ''}
+    &middot; <a href="../data/{e(data['_basename'])}.json">JSON</a>
+  </p>
+  <div class="stats">{''.join(stats)}</div>"""
+    return _graph_page(f"steamban: {name} ({sid})", header, data, "../", d3_src, d3_sri)
+
+
+def render_network(data: dict, d3_src: str, d3_sri: Optional[str]) -> str:
+    e = html.escape
+    s = data["summary"]
+    by_id = {n["id"]: n for n in data["nodes"]}
+    hub_links = []
+    for sid in data["hubs"]:
+        n = by_id.get(sid, {})
+        label = f"{n.get('name') or '(no name)'} ({sid})"
+        if n.get("report"):
+            hub_links.append(f'<a href="reports/{e(n["report"])}.html">{e(label)}</a>')
+        else:
+            hub_links.append(e(label))
+    stats = [
+        _stat(s["hubs"], "scanned accounts"),
+        _stat(s["friends"], "friends of scanned accounts"),
+        _stat(s["friends_matched"], "banned friends"),
+        _stat(s["outer_matched"], "banned friends-of-friends"),
+        _stat(f"{s['accounts']:,}", "accounts in database"),
+        _stat(f"{s['friendships']:,}", "friendships in database"),
+    ]
+    header = f"""  <a class="back" href="index.html">&larr; All results</a>
+  <h1>Merged network</h1>
+  <p class="meta">Every scan in the database combined &middot; built {e(data['generated'].replace('T', ' ').replace('Z', ' UTC'))}
+    &middot; scanned accounts: {' &middot; '.join(hub_links) or 'none'}</p>
+  <div class="stats">{''.join(stats)}</div>"""
+    return _graph_page("steamban: merged network", header, data, "", d3_src, d3_sri)
+
+
+def write_network(outdir: str, data: dict, d3_src: str, d3_sri: Optional[str]) -> str:
+    path = os.path.join(outdir, "network.html")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(render_network(data, d3_src, d3_sri))
+    return path
+
+
+def write_assets(outdir: str) -> None:
+    adir = os.path.join(outdir, "assets")
+    os.makedirs(adir, exist_ok=True)
+    for name, content in (("steamban.css", ASSET_CSS),
+                          ("steamban-graph.js", ASSET_GRAPH_JS),
+                          ("steamban-index.js", ASSET_INDEX_JS)):
+        with open(os.path.join(adir, name), "w", encoding="utf-8") as fh:
+            fh.write(content)
+
+
+def write_html_report(outdir: str, data: dict, d3_src: str, d3_sri: Optional[str]) -> str:
+    for sub in ("reports", "data"):
+        os.makedirs(os.path.join(outdir, sub), exist_ok=True)
+    stamp = data["generated"].replace("-", "").replace(":", "")  # 20261219T153400Z
+    base = f"{data['target_id']}-{stamp}"
+    n = 1
+    while os.path.exists(os.path.join(outdir, "data", base + ".json")):
+        n += 1
+        base = f"{data['target_id']}-{stamp}-{n}"
+    data["_basename"] = base
+    with open(os.path.join(outdir, "data", base + ".json"), "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, separators=(",", ":"))
+    path = os.path.join(outdir, "reports", base + ".html")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(render_report(data, d3_src, d3_sri))
+    return path
+
+
+def rebuild_index(outdir: str) -> str:
+    """Regenerate index.html from every stored data/*.json (newest first)."""
+    e = html.escape
+    ddir = os.path.join(outdir, "data")
+    entries = []
+    for fn in os.listdir(ddir) if os.path.isdir(ddir) else []:
+        if not fn.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(ddir, fn), encoding="utf-8") as fh:
+                d = json.load(fh)
+            d["_basename"] = fn[:-5]
+            if os.path.exists(os.path.join(outdir, "reports", d["_basename"] + ".html")):
+                entries.append(d)
+        except (OSError, ValueError, KeyError):
+            continue
+    entries.sort(key=lambda d: (d.get("generated", ""), d["_basename"]), reverse=True)
+    rows = []
+    for d in entries:
+        s = d.get("summary", {})
+        sid = d.get("target_id", "?")
+        name = d.get("target_name") or "(no name)"
+        href = f"reports/{d['_basename']}.html"
+        depth = d.get("depth", 0)
+        friends = (f"{s.get('friends_matched', 0)} / {s.get('friends', 0)}"
+                   if depth >= 1 and s.get("friends_list") == "public"
+                   else (s.get("friends_list", "-") if depth >= 1 else "-"))
+        fof = (f"{s.get('fof_matched', 0)} / {s.get('fof_total', 0)}"
+               if depth >= 2 and s.get("friends_list") == "public" else "-")
+        rows.append(
+            f'<tr data-search="{e((sid + " " + name).lower())}">'
+            f'<td class="mono">{e(d.get("generated", "").replace("T", " ").replace("Z", ""))}</td>'
+            f'<td class="mono"><a href="{e(href)}">{e(sid)}</a></td>'
+            f'<td><a href="{e(href)}">{e(name)}</a></td>'
+            f'<td>{e(d.get("target_bans", "-"))}</td>'
+            f'<td>{depth}</td>'
+            f'<td>{e(d.get("filter", {}).get("label", "-"))}</td>'
+            f'<td>{e(str(friends))}</td>'
+            f'<td>{e(fof)}</td>'
+            f'<td><a href="data/{e(d["_basename"])}.json">json</a></td></tr>')
+    body = "\n".join(rows) or '<tr><td colspan="9" class="muted">No results stored yet.</td></tr>'
+    network_link = ('  <p><a href="network.html">Merged network view</a> '
+                    '<span class="muted">(every scan in the database combined)</span></p>'
+                    if os.path.exists(os.path.join(outdir, "network.html")) else "")
+    page = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>steamban results</title>
+<link rel="stylesheet" href="assets/steamban.css">
+</head>
+<body class="index">
+<header class="top">
+  <h1>steamban results</h1>
+  <p class="meta">{len(entries)} stored scan{'s' if len(entries) != 1 else ''}, newest first. Updated {e(datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC'))}.</p>
+{network_link}
+  <input type="search" id="filter" placeholder="Filter by name or SteamID64">
+</header>
+<section class="table-wrap">
+<table id="results">
+<thead><tr><th>Scanned (UTC)</th><th>SteamID64</th><th>Display name</th><th>Target bans</th>
+<th>Depth</th><th>Filter</th><th>Matching friends</th><th>Matching friends-of-friends</th><th>Data</th></tr></thead>
+<tbody>
+{body}
+</tbody>
+</table>
+</section>
+<script src="assets/steamban-index.js"></script>
+</body>
+</html>
+"""
+    path = os.path.join(outdir, "index.html")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(page)
+    return path
+
+
+ASSET_CSS = r"""
+:root {
+  --bg: #0e1116; --panel: #161b22; --border: #2a313c; --text: #d6dde6; --muted: #8b949e;
+  --accent: #58a6ff; --target: #58a6ff; --vac: #f85149; --game: #f0a03e; --trade: #a371f7;
+  --community: #db61a2; --otherban: #5c6670; --clean: #3a424d; --ring: #ffffff;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.muted { color: var(--muted); }
+.mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; }
+.top { padding: 14px 24px 10px; border-bottom: 1px solid var(--border); }
+.top h1 { margin: 4px 0; font-size: 22px; word-break: break-word; }
+.back { font-size: 13px; }
+.sid { color: var(--muted); font: 14px ui-monospace, Consolas, monospace; margin-left: 6px; }
+.meta { color: var(--muted); margin: 4px 0 10px; }
+.stats { display: flex; flex-wrap: wrap; gap: 8px 28px; }
+.stat b { display: block; font-size: 18px; }
+.stat span { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+.layout { display: grid; grid-template-columns: 1fr 340px; height: calc(100vh - 150px); min-height: 520px; }
+.graph-wrap { position: relative; overflow: hidden; border-right: 1px solid var(--border); }
+#graph { display: block; width: 100%; height: 100%; cursor: grab; }
+#graph:active { cursor: grabbing; }
+.controls { position: absolute; top: 10px; left: 10px; right: 10px; z-index: 2;
+  display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: center;
+  background: rgba(22, 27, 34, .88); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; }
+.controls .group { display: inline-flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; }
+.controls label { white-space: nowrap; cursor: pointer; user-select: none; }
+input[type=search] { background: var(--bg); color: var(--text); border: 1px solid var(--border);
+  border-radius: 4px; padding: 4px 8px; width: 240px; font: inherit; }
+button { background: #21262d; color: var(--text); border: 1px solid var(--border); border-radius: 4px;
+  padding: 3px 10px; font: inherit; cursor: pointer; }
+button:hover { border-color: var(--muted); }
+.legend { position: absolute; left: 10px; bottom: 10px; right: 10px; z-index: 2; display: flex; flex-wrap: wrap;
+  gap: 4px 14px; font-size: 12px; background: rgba(22, 27, 34, .8); border: 1px solid var(--border);
+  border-radius: 6px; padding: 5px 10px; pointer-events: none; }
+.dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; vertical-align: -1px; }
+.dot.target { background: var(--target); } .dot.vac { background: var(--vac); }
+.dot.game { background: var(--game); } .dot.trade { background: var(--trade); }
+.dot.community { background: var(--community); } .dot.otherban { background: var(--otherban); }
+.dot.clean { background: var(--clean); } .dot.ring { border: 2px solid var(--ring); }
+.tooltip { position: absolute; z-index: 3; pointer-events: none; max-width: 300px; font-size: 12px;
+  background: rgba(0, 0, 0, .88); border: 1px solid var(--border); border-radius: 4px; padding: 6px 8px; }
+.tooltip b { display: block; word-break: break-word; }
+.panel { background: var(--panel); padding: 14px 16px; overflow: auto; }
+.panel h2 { margin: 0 0 2px; font-size: 17px; word-break: break-word; }
+.panel h3 { margin: 16px 0 4px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.panel dl { display: grid; grid-template-columns: minmax(6em, 42%) 1fr; gap: 3px 12px; margin: 12px 0; }
+.panel dt { color: var(--muted); }
+.panel dd { margin: 0; }
+.panel ul { list-style: none; padding: 0; margin: 0; }
+.panel li { margin: 1px 0; }
+.linkish { background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; text-align: left; font: inherit; }
+.linkish:hover { text-decoration: underline; }
+.badge { display: inline-block; padding: 0 7px; border-radius: 3px; font-size: 12px; margin: 6px 4px 0 0; color: #0e1116; font-weight: 600; }
+.badge.vac { background: var(--vac); } .badge.game { background: var(--game); }
+.badge.trade { background: var(--trade); } .badge.community { background: var(--community); }
+.badge.none { background: var(--clean); color: var(--text); }
+.table-wrap { padding: 16px 24px 40px; overflow-x: auto; }
+.table-wrap h2 { font-size: 16px; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: left; padding: 4px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+th { color: var(--muted); font-weight: 600; background: var(--bg); position: sticky; top: 0; }
+#accounts th { cursor: pointer; user-select: none; }
+#accounts tbody tr { cursor: pointer; }
+tbody tr:hover { background: #1c2230; }
+tr.selected { background: #22304a !important; }
+td.c-vac { color: var(--vac); } td.c-game { color: var(--game); }
+td.c-trade { color: var(--trade); } td.c-community { color: var(--community); }
+.index .top input { margin-top: 6px; }
+@media (max-width: 960px) {
+  .layout { grid-template-columns: 1fr; height: auto; }
+  .graph-wrap { height: 75vh; border-right: 0; }
+}
+"""
+
+ASSET_INDEX_JS = r"""
+(() => {
+  "use strict";
+  const box = document.getElementById("filter");
+  const rows = Array.from(document.querySelectorAll("#results tbody tr[data-search]"));
+  box.addEventListener("input", () => {
+    const q = box.value.trim().toLowerCase();
+    for (const r of rows) r.hidden = q !== "" && !r.dataset.search.includes(q);
+  });
+})();
+"""
+
+ASSET_GRAPH_JS = r"""
+(() => {
+  "use strict";
+  // All Steam-supplied text (display names) is inserted with textContent only.
+  const DATA = JSON.parse(document.getElementById("steamban-data").textContent);
+  const TYPES = ["vac", "game", "trade", "community"];
+  const HUB_IDS = DATA.hubs || [DATA.target_id];
+  const MULTI = !!DATA.network;
+  const REL = [MULTI ? "Scanned account" : "Target", "Friend", "Friend of friend"];
+  const css = getComputedStyle(document.documentElement);
+  const C = {};
+  for (const k of [...TYPES, "target", "otherban", "clean", "ring", "accent", "muted"]) {
+    C[k] = css.getPropertyValue("--" + k).trim() || "#888";
+  }
+  const HAS = {
+    vac: n => n.vac > 0, game: n => n.game > 0,
+    trade: n => !!n.trade, community: n => !!n.community,
+  };
+
+  // ---- data ---------------------------------------------------------------
+  const nodes = DATA.nodes.map(n => Object.assign({}, n, {
+    types: TYPES.filter(t => HAS[t](n)), via: [], fofs: [], mutuals: [], hubLinks: [],
+  }));
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  const links = DATA.links
+    .filter(l => byId.has(l.source) && byId.has(l.target))
+    .map(l => ({ source: byId.get(l.source), target: byId.get(l.target), kind: l.kind,
+                 since: l.friend_since || null }));
+  const adj = new Map(nodes.map(n => [n, new Set()]));
+  for (const l of links) {
+    adj.get(l.source).add(l.target);
+    adj.get(l.target).add(l.source);
+    if (l.kind === "fof") { l.target.via.push(l.source); l.source.fofs.push(l.target); }
+    if (l.kind === "mutual") { l.source.mutuals.push(l.target); l.target.mutuals.push(l.source); }
+    if (l.kind === "friend") {
+      const [h, f] = l.source.degree === 0 ? [l.source, l.target] : [l.target, l.source];
+      if (f.degree !== 0) f.hubLinks.push({ hub: h, since: l.since });
+    }
+  }
+  const hubs = HUB_IDS.map(id => byId.get(id)).filter(Boolean);
+  // A single target is pinned at the centre; several hubs float and find their own places.
+  const pinned = hubs.length === 1 ? hubs[0] : null;
+  if (pinned) { pinned.fx = 0; pinned.fy = 0; }
+  for (const n of nodes) {
+    n.r = n.degree === 0 ? 11
+      : n.degree === 1 ? 4 + Math.min(6, Math.sqrt(n.fofs.length))
+      : 2.6 + Math.min(4, (n.via.length - 1) * 0.8);
+  }
+
+  // ---- state & controls ---------------------------------------------------
+  const state = {
+    active: new Set(DATA.filter.types && DATA.filter.types.length ? DATA.filter.types : TYPES),
+    showClean: true, showFof: true, showMutual: true, selected: null, hover: null,
+    sortKey: "days", sortDir: 1,
+  };
+  const $ = id => document.getElementById(id);
+  const hit = n => n.types.some(t => state.active.has(t));
+  for (const t of TYPES) {
+    const cb = $("type-" + t);
+    cb.checked = state.active.has(t);
+    cb.addEventListener("change", () => {
+      cb.checked ? state.active.add(t) : state.active.delete(t);
+      refresh();
+    });
+  }
+  for (const [id, key] of [["show-clean", "showClean"], ["show-fof", "showFof"], ["show-mutual", "showMutual"]]) {
+    $(id).checked = state[key];
+    $(id).addEventListener("change", e => { state[key] = e.target.checked; refresh(); });
+  }
+  if (DATA.depth < 2) {
+    $("show-fof").parentElement.hidden = true;
+    $("show-mutual").parentElement.hidden = true;
+  }
+
+  let order = [];
+  function computeVisible() {
+    for (const n of nodes) {
+      if (n.degree === 2) n.visible = state.showFof && (state.showClean || hit(n));
+    }
+    for (const n of nodes) {
+      if (n.degree === 1) n.visible = state.showClean || hit(n) || n.fofs.some(f => f.visible);
+    }
+    for (const n of nodes) if (n.degree === 0) n.visible = true;
+    for (const l of links) {
+      l.visible = l.source.visible && l.target.visible
+        && ((l.kind !== "mutual" && l.kind !== "other") || state.showMutual);
+    }
+    // Draw unflagged first so flagged nodes sit on top; target last.
+    order = nodes.filter(n => n.visible).sort((a, b) =>
+      (a.degree === 0) - (b.degree === 0) || hit(a) - hit(b) || b.degree - a.degree);
+  }
+
+  // ---- simulation ---------------------------------------------------------
+  const sim = d3.forceSimulation(nodes)
+    .force("link", d3.forceLink(links)
+      .distance(l => l.kind === "friend" ? 90 : l.kind === "fof" ? 26 : 60)
+      .strength(l => l.kind === "mutual" ? 0.02 : l.kind === "friend" ? 0.2 : 0.5))
+    .force("charge", d3.forceManyBody()
+      .strength(n => n.degree === 0 ? -400 : n.degree === 1 ? -45 : -7).distanceMax(500))
+    .force("collide", d3.forceCollide(n => n.r + 1))
+    .force("center", pinned ? null : d3.forceCenter(0, 0))
+    .on("tick", draw);
+  let fitted = false;
+  sim.on("end", () => { if (!fitted) { fitted = true; fit(); } });
+
+  // ---- canvas, zoom, drag -------------------------------------------------
+  const canvas = $("graph");
+  const ctx = canvas.getContext("2d");
+  const wrap = $("graph-wrap");
+  const tooltip = $("tooltip");
+  let width = 0, height = 0, dpr = 1, transform = d3.zoomIdentity;
+
+  function resize() {
+    const rect = canvas.getBoundingClientRect();
+    dpr = window.devicePixelRatio || 1;
+    width = rect.width; height = rect.height;
+    canvas.width = Math.max(1, Math.round(width * dpr));
+    canvas.height = Math.max(1, Math.round(height * dpr));
+    draw();
+  }
+
+  function nodeAt(mx, my, slackPx = 6) {
+    const [x, y] = transform.invert([mx, my]);
+    const lim = slackPx / transform.k;
+    let best = null, bestD = Infinity;
+    for (const n of order) {
+      const d = Math.hypot(n.x - x, n.y - y) - n.r;
+      if (d < lim && d <= bestD) { best = n; bestD = d; }
+    }
+    return best;
+  }
+
+  const zoom = d3.zoom().scaleExtent([0.03, 10])
+    .on("zoom", e => { transform = e.transform; draw(); });
+  const drag = d3.drag()
+    .subject(e => {
+      const n = nodeAt(e.x, e.y);
+      return n ? { n, x: transform.applyX(n.x), y: transform.applyY(n.y) } : null;
+    })
+    .on("start", e => {
+      if (!e.active && !paused) sim.alphaTarget(0.15).restart();
+      e.subject.n.fx = e.subject.n.x; e.subject.n.fy = e.subject.n.y;
+    })
+    .on("drag", e => {
+      e.subject.n.fx = transform.invertX(e.x); e.subject.n.fy = transform.invertY(e.y);
+      if (paused) { e.subject.n.x = e.subject.n.fx; e.subject.n.y = e.subject.n.fy; draw(); }
+    })
+    .on("end", e => {
+      if (!e.active) sim.alphaTarget(0);
+      if (e.subject.n !== pinned) { e.subject.n.fx = null; e.subject.n.fy = null; }
+    });
+  d3.select(canvas).call(drag).call(zoom).on("dblclick.zoom", null);
+
+  canvas.addEventListener("mousemove", e => {
+    const [mx, my] = d3.pointer(e, canvas);
+    const n = nodeAt(mx, my);
+    if (n !== state.hover) { state.hover = n; draw(); }
+    if (!n) { tooltip.hidden = true; return; }
+    tooltip.replaceChildren(
+      el("b", { text: n.name || "(no name)" }),
+      el("div", { class: "mono muted", text: n.id }),
+      el("div", { text: `${REL[n.degree]} · ${banText(n)}` }),
+      n.degree === 2 ? el("div", { class: "muted", text: `via ${n.via.map(v => v.name || v.id).join(", ")}` }) : null,
+      MULTI && n.degree === 1 ? el("div", { class: "muted", text: `friend of ${n.hubLinks.map(x => x.hub.name || x.hub.id).join(", ")}` }) : null);
+    tooltip.hidden = false;
+    const tw = tooltip.offsetWidth, th = tooltip.offsetHeight;
+    tooltip.style.left = Math.min(mx + 14, width - tw - 6) + "px";
+    tooltip.style.top = Math.min(my + 14, height - th - 6) + "px";
+  });
+  canvas.addEventListener("mouseleave", () => { tooltip.hidden = true; state.hover = null; draw(); });
+  canvas.addEventListener("click", e => {
+    const [mx, my] = d3.pointer(e, canvas);
+    select(nodeAt(mx, my));
+  });
+
+  function fit() {
+    const vis = order.length ? order : nodes;
+    const xs = vis.map(n => n.x), ys = vis.map(n => n.y);
+    const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+    const k = Math.min(4, 0.9 * Math.min(width / Math.max(1, x1 - x0), (height - 90) / Math.max(1, y1 - y0)));
+    const t = d3.zoomIdentity.translate(width / 2, height / 2 + 10).scale(k)
+      .translate(-(x0 + x1) / 2, -(y0 + y1) / 2);
+    d3.select(canvas).transition().duration(600).call(zoom.transform, t);
+  }
+  $("fit").addEventListener("click", fit);
+  let paused = false;
+  $("pause").addEventListener("click", e => {
+    paused = !paused;
+    paused ? sim.stop() : sim.alpha(0.3).restart();
+    e.target.textContent = paused ? "Resume layout" : "Pause layout";
+  });
+
+  // ---- drawing ------------------------------------------------------------
+  function colour(n) {
+    if (n.degree === 0) return C.target;
+    const t = TYPES.find(t => state.active.has(t) && n.types.includes(t));
+    if (t) return C[t];
+    return n.types.length ? C.otherban : C.clean;
+  }
+  let raf = 0;
+  function draw() { if (!raf) raf = requestAnimationFrame(render); }
+  function render() {
+    raf = 0;
+    const k = transform.k, sel = state.selected, nb = sel ? adj.get(sel) : null;
+    const focus = n => !sel || n === sel || nb.has(n);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    ctx.translate(transform.x, transform.y);
+    ctx.scale(k, k);
+
+    // links, batched by style
+    const batches = { friend: [], fof: [], mutual: [], other: [], lit: [] };
+    for (const l of links) {
+      if (!l.visible) continue;
+      if (sel && (l.source === sel || l.target === sel)) batches.lit.push(l);
+      else batches[l.kind].push(l);
+    }
+    const stroke = (arr, colourValue, alpha, w) => {
+      if (!arr.length) return;
+      ctx.globalAlpha = alpha; ctx.strokeStyle = colourValue; ctx.lineWidth = w / k;
+      ctx.beginPath();
+      for (const l of arr) { ctx.moveTo(l.source.x, l.source.y); ctx.lineTo(l.target.x, l.target.y); }
+      ctx.stroke();
+    };
+    const dim = sel ? 0.25 : 1;
+    stroke(batches.mutual, C.muted, 0.06 * dim, 1);
+    stroke(batches.other, C.muted, 0.06 * dim, 1);
+    stroke(batches.friend, C.muted, 0.22 * dim, 1);
+    stroke(batches.fof, C.muted, 0.3 * dim, 1);
+    stroke(batches.lit, C.ring, 0.8, 1.5);
+
+    // nodes
+    for (const n of order) {
+      ctx.globalAlpha = focus(n) ? (hit(n) || n.degree === 0 ? 1 : 0.75) : 0.12;
+      ctx.fillStyle = colour(n);
+      ctx.beginPath(); ctx.arc(n.x, n.y, n.r, 0, 2 * Math.PI); ctx.fill();
+      if (n.degree === 0 && n.types.length) {
+        ctx.strokeStyle = C[n.types[0]]; ctx.lineWidth = 3; ctx.stroke();
+      }
+      if (n.ban_after && hit(n)) {
+        ctx.strokeStyle = C.ring; ctx.lineWidth = Math.max(1, 1.5 / Math.sqrt(k)); ctx.stroke();
+      }
+      if (n === sel || n === state.hover) {
+        ctx.globalAlpha = 1; ctx.strokeStyle = C.accent; ctx.lineWidth = 2.5 / k;
+        ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 3 / k, 0, 2 * Math.PI); ctx.stroke();
+      }
+    }
+
+    // labels: target always; selection and neighbours; flagged nodes when zoomed in
+    ctx.globalAlpha = 1;
+    ctx.font = `${12 / k}px system-ui, sans-serif`;
+    ctx.textAlign = "center"; ctx.textBaseline = "top";
+    ctx.fillStyle = "#e6edf3";
+    // Label a selection's neighbours only when there are few enough to read.
+    let labelNb = null;
+    if (sel) {
+      const vis = [...nb].filter(m => m.visible);
+      const flagged = vis.filter(hit);
+      labelNb = new Set(vis.length <= 40 ? vis : flagged.length <= 40 ? flagged : []);
+    }
+    for (const n of order) {
+      const show = n.degree === 0 || n === sel || (labelNb && labelNb.has(n)) || n === state.hover
+        || (k > 2.2 && hit(n) && focus(n));
+      if (show) ctx.fillText(n.name || n.id, n.x, n.y + n.r + 2 / k);
+    }
+  }
+
+  // ---- helpers ------------------------------------------------------------
+  function el(tag, props, ...kids) {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(props || {})) {
+      if (k === "class") e.className = v;
+      else if (k === "text") e.textContent = v;
+      else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+      else e.setAttribute(k, v);
+    }
+    for (const c of kids) if (c != null) e.append(c);
+    return e;
+  }
+  const profileUrl = id => "https://steamcommunity.com/profiles/" + encodeURIComponent(id);
+  function banText(n) {
+    const p = [];
+    if (n.vac) p.push(`VAC x${n.vac}`);
+    if (n.game) p.push(`Game x${n.game}`);
+    if (n.trade) p.push(`Trade ${n.trade}`);
+    if (n.community) p.push("Community");
+    return p.length ? p.join(", ") : "no bans";
+  }
+  const yesNo = v => v == null ? "-" : (v ? "yes" : "no");
+
+  // ---- selection & side panel ----------------------------------------------
+  const panel = $("panel");
+  function select(n, centre) {
+    state.selected = n || null;
+    renderPanel(state.selected);
+    for (const tr of tbody.children) tr.classList.toggle("selected", tr._node === state.selected);
+    if (n && centre) d3.select(canvas).transition().duration(600).call(zoom.translateTo, n.x, n.y);
+    draw();
+  }
+  function nodeList(title, list, note) {
+    if (!list.length) return [];
+    const sorted = list.slice().sort((a, b) => hit(b) - hit(a) || (a.name || "").localeCompare(b.name || ""));
+    const ul = el("ul");
+    for (const m of sorted.slice(0, 100)) {
+      const extra = note ? note(m) : (m.types.length ? banText(m) : "");
+      ul.append(el("li", {},
+        el("button", { class: "linkish", type: "button", text: m.name || m.id, onclick: () => select(m, true) }),
+        extra ? el("span", { class: "muted", text: " · " + extra }) : null));
+    }
+    if (sorted.length > 100) ul.append(el("li", { class: "muted", text: `+${sorted.length - 100} more` }));
+    return [el("h3", { text: `${title} (${list.length})` }), ul];
+  }
+  function renderPanel(n) {
+    panel.replaceChildren();
+    if (!n) {
+      panel.append(
+        el("h2", { text: "Details" }),
+        el("p", { class: "muted", text: "Hover a node for a summary; click it for details and its connections. " +
+          "Drag to move nodes, scroll to zoom, drag the background to pan." }),
+        el("p", { class: "muted", text: `${nodes.length} nodes, ${links.length} links in this report.` }));
+      return;
+    }
+    const badges = el("div");
+    if (!n.types.length) badges.append(el("span", { class: "badge none", text: "no bans" }));
+    for (const t of n.types) badges.append(el("span", { class: "badge " + t, text: banText({ [t]: n[t] }) }));
+    const dl = el("dl");
+    const row = (k, v) => { if (v != null && v !== "") dl.append(el("dt", { text: k }), el("dd", { text: String(v) })); };
+    row("Relation", REL[n.degree]);
+    row("Profile", n.visibility);
+    row("Created", n.created);
+    if (n.days != null) row("Last VAC/game ban", `${n.days} days ago (~${n.last_ban})`);
+    if (n.degree === 1) {
+      if (!MULTI || n.hubLinks.length <= 1) row("Friends since", n.friend_since || "-");
+      row("Banned after friending", yesNo(n.ban_after));
+    }
+    if (n.degree === 0 && n.scanned_at) {
+      row("Last scanned", n.scanned_at.replace("T", " ").replace("Z", " UTC"));
+      row("Scan depth", n.scan_depth);
+    }
+    const hubFriends = n.degree === 0 ? [...adj.get(n)].filter(m => m.degree === 1) : [];
+    if (n.degree === 0 && MULTI) {
+      row("Friends in graph", hubFriends.length);
+      row("Shared friends", hubFriends.filter(m => m.hubLinks.length > 1).length);
+    }
+    if (n.updated) row("Data from", n.updated);
+    if (n.friends_list && n.friends_list !== "not checked")
+      row("Friends list", n.friends_list + (n.friend_count != null ? ` (${n.friend_count})` : ""));
+    panel.append(
+      el("h2", { text: n.name || "(no name)" }),
+      el("div", { class: "mono muted", text: n.id }),
+      el("a", { href: profileUrl(n.id), target: "_blank", rel: "noopener noreferrer", text: "Open Steam profile ↗" }),
+      n.report ? el("div", {}, el("a", { href: "reports/" + encodeURIComponent(n.report) + ".html", text: "Latest scan report" })) : null,
+      badges, dl,
+      ...(n.degree === 0 ? nodeList("Friends with highlighted bans", hubFriends.filter(hit)) : []),
+      ...(MULTI && n.degree === 0 ? nodeList("Scanned accounts it is friends with",
+            [...adj.get(n)].filter(m => m.degree === 0)) : []),
+      ...(MULTI && n.degree === 1 ? nodeList("Friend of scanned accounts", n.hubLinks.map(x => x.hub),
+            h => { const x = n.hubLinks.find(y => y.hub === h); return x && x.since ? "since " + x.since : ""; }) : []),
+      ...(n.degree === 2 ? nodeList(MULTI ? "Linked via friends of scanned accounts" : "Linked via target's friends", n.via) : []),
+      ...(n.degree === 1 ? nodeList(MULTI ? "Banned friends-of-friends linked" : "Friends-of-friends in this report", n.fofs) : []),
+      ...(n.degree === 1 ? nodeList(MULTI ? "Also friends with" : "Mutual friends with target", n.mutuals) : []));
+  }
+
+  // ---- table ----------------------------------------------------------------
+  const COLS = [
+    { key: "id", label: "SteamID64", get: n => n.id, cls: "mono" },
+    { key: "name", label: "Name", get: n => n.name || "(no name)", sort: n => (n.name || "").toLowerCase() },
+    { key: "rel", label: "Relation", get: n => REL[n.degree], sort: n => n.degree },
+    { key: "vac", label: "VAC", get: n => n.vac || "-", sort: n => -n.vac, cls: n => n.vac ? "c-vac" : "" },
+    { key: "game", label: "Game", get: n => n.game || "-", sort: n => -n.game, cls: n => n.game ? "c-game" : "" },
+    { key: "trade", label: "Trade", get: n => n.trade || "-", sort: n => n.trade ? 0 : 1, cls: n => n.trade ? "c-trade" : "" },
+    { key: "community", label: "Comm", get: n => n.community ? "yes" : "-", sort: n => n.community ? 0 : 1, cls: n => n.community ? "c-community" : "" },
+    { key: "days", label: "Last ban", get: n => n.days != null ? n.days + "d" : "-", sort: n => n.days != null ? n.days : 1e9 },
+    { key: "since", label: "Friends since", get: n => n.friend_since || (n.hubLinks.length > 1 ? `${n.hubLinks.length} hubs` : "-"), sort: n => n.friend_since || "~" },
+    { key: "after", label: "Ban after?", get: n => n.degree === 1 ? yesNo(n.ban_after) : "-", sort: n => n.ban_after ? 0 : n.ban_after === false ? 1 : 2 },
+    { key: "links", label: "Links", get: n => n.degree === 2 ? `via ${n.via.length}` : n.degree === 1 ? `${n.fofs.length} fof` : "-", sort: n => -(n.via.length + n.fofs.length) },
+  ];
+  const thead = document.querySelector("#accounts thead");
+  const tbody = document.querySelector("#accounts tbody");
+  const headRow = el("tr");
+  for (const c of COLS) {
+    headRow.append(el("th", { text: c.label, onclick: () => {
+      state.sortDir = state.sortKey === c.key ? -state.sortDir : 1;
+      state.sortKey = c.key; buildTable();
+    } }));
+  }
+  thead.append(headRow);
+  function buildTable() {
+    const col = COLS.find(c => c.key === state.sortKey);
+    const key = col.sort || col.get;
+    const rows = nodes.filter(hit).sort((a, b) => {
+      const x = key(a), y = key(b);
+      return (x < y ? -1 : x > y ? 1 : 0) * state.sortDir || a.degree - b.degree;
+    });
+    $("table-title").textContent = `Accounts with highlighted bans (${rows.length})`;
+    tbody.replaceChildren(...rows.map(n => {
+      const tr = el("tr", { onclick: () => {
+        if (!n.visible) { state.showClean = true; state.showFof = true;
+          $("show-clean").checked = true; $("show-fof").checked = true; refresh(); }
+        select(n, true); window.scrollTo({ top: 0, behavior: "smooth" });
+      } });
+      tr._node = n;
+      if (n === state.selected) tr.classList.add("selected");
+      for (const c of COLS) {
+        const cls = [typeof c.cls === "function" ? c.cls(n) : c.cls || ""].join(" ").trim();
+        tr.append(el("td", cls ? { class: cls, text: String(c.get(n)) } : { text: String(c.get(n)) }));
+      }
+      return tr;
+    }));
+  }
+
+  // ---- search ---------------------------------------------------------------
+  $("search").addEventListener("keydown", e => {
+    if (e.key !== "Enter") return;
+    const q = e.target.value.trim().toLowerCase();
+    if (!q) return;
+    const n = byId.get(q) || nodes.find(n => n.id.includes(q))
+      || nodes.find(n => (n.name || "").toLowerCase().includes(q));
+    if (!n) { e.target.setCustomValidity("No match"); e.target.reportValidity(); return; }
+    e.target.setCustomValidity("");
+    if (!n.visible) {
+      state.showClean = true; state.showFof = true;
+      $("show-clean").checked = true; $("show-fof").checked = true; refresh();
+    }
+    select(n, true);
+  });
+  $("search").addEventListener("input", e => e.target.setCustomValidity(""));
+
+  function refresh() { computeVisible(); buildTable(); renderPanel(state.selected); draw(); }
+
+  // ---- go -------------------------------------------------------------------
+  new ResizeObserver(resize).observe(canvas);
+  resize();
+  d3.select(canvas).call(zoom.transform, d3.zoomIdentity.translate(width / 2, height / 2 + 10).scale(0.6));
+  refresh();
+})();
+"""
+
+
+# --------------------------------------------------------------------------- #
+# SQLite store (--db) and merged network graph
+# --------------------------------------------------------------------------- #
+# Latest state only: each account row holds its most recent profile and ban
+# data, and friendships reflect the most recently fetched friend lists
+# (a re-fetched public list replaces that account's previous friendships).
+
+DB_SCHEMA_VERSION = 1
+DB_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT
+);
+CREATE TABLE IF NOT EXISTS scans (
+  id           INTEGER PRIMARY KEY,
+  target       TEXT NOT NULL,
+  started_at   TEXT NOT NULL,
+  depth        INTEGER NOT NULL,
+  tool_version TEXT,
+  report       TEXT                       -- basename of the HTML report, if any
+);
+CREATE INDEX IF NOT EXISTS scans_target ON scans (target);
+CREATE TABLE IF NOT EXISTS accounts (
+  steamid          TEXT PRIMARY KEY,
+  name             TEXT,
+  visibility       TEXT,
+  created          TEXT,
+  vac_bans         INTEGER NOT NULL DEFAULT 0,
+  game_bans        INTEGER NOT NULL DEFAULT 0,
+  economy_ban      TEXT    NOT NULL DEFAULT 'none',
+  community_banned INTEGER NOT NULL DEFAULT 0,
+  last_ban_date    TEXT,                  -- absolute date of most recent VAC/game ban
+  friends_list     TEXT,                  -- public / private / error; NULL = never checked
+  friend_count     INTEGER,
+  updated_at       TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS friendships (
+  a            TEXT NOT NULL,
+  b            TEXT NOT NULL,
+  friend_since TEXT,
+  last_seen    TEXT NOT NULL,
+  PRIMARY KEY (a, b),
+  CHECK (a < b)
+);
+CREATE INDEX IF NOT EXISTS friendships_b ON friendships (b);
+"""
+
+
+def db_open(path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(os.path.expanduser(path))
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.executescript(DB_SCHEMA)
+    row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    if row is None:
+        with conn:
+            conn.execute("INSERT INTO meta (key, value) VALUES ('schema_version', ?)",
+                         (str(DB_SCHEMA_VERSION),))
+    elif int(row[0]) > DB_SCHEMA_VERSION:
+        raise SystemExit(f"error: {path} was written by a newer steamban "
+                         f"(schema {row[0]}); upgrade the tool")
+    return conn
+
+
+def _pair(x: str, y: str) -> Tuple[str, str]:
+    return (x, y) if x < y else (y, x)
+
+
+def db_store_scan(conn: sqlite3.Connection, players: Dict[str, Player], target_id: str,
+                  depth: int, started_at: str, report: Optional[str]) -> None:
+    today = started_at[:10]
+    with conn:  # one transaction per scan
+        conn.execute("INSERT INTO scans (target, started_at, depth, tool_version, report) "
+                     "VALUES (?, ?, ?, ?, ?)",
+                     (target_id, started_at, depth, __version__, report))
+        conn.executemany("""
+            INSERT INTO accounts (steamid, name, visibility, created, vac_bans, game_bans,
+                                  economy_ban, community_banned, last_ban_date,
+                                  friends_list, friend_count, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (steamid) DO UPDATE SET
+              name = excluded.name, visibility = excluded.visibility,
+              created = excluded.created, vac_bans = excluded.vac_bans,
+              game_bans = excluded.game_bans, economy_ban = excluded.economy_ban,
+              community_banned = excluded.community_banned,
+              last_ban_date = excluded.last_ban_date,
+              friends_list = COALESCE(excluded.friends_list, accounts.friends_list),
+              friend_count = COALESCE(excluded.friend_count, accounts.friend_count),
+              updated_at = excluded.updated_at
+            """, [(
+                p.steamid, p.name, p.visibility, iso(p.created),
+                max(p.vac_bans, 1) if p.has("vac") else 0, p.game_bans,
+                p.economy_ban or "none", int(p.community_banned), iso(p.last_ban_ts),
+                None if p.friends_list == "not checked" else p.friends_list,
+                p.friend_count, started_at,
+            ) for p in players.values()])
+
+        # Friendships: every fetched public list is authoritative for that account.
+        for p in players.values():
+            if p.friends_raw is None:
+                continue
+            new = {fid: iso(since) for fid, since in p.friends_raw}
+            existing = {a if b == p.steamid else b for a, b in conn.execute(
+                "SELECT a, b FROM friendships WHERE a = ? OR b = ?", (p.steamid, p.steamid))}
+            gone = existing - set(new)
+            conn.executemany("DELETE FROM friendships WHERE a = ? AND b = ?",
+                             [_pair(p.steamid, g) for g in gone])
+            conn.executemany("""
+                INSERT INTO friendships (a, b, friend_since, last_seen) VALUES (?, ?, ?, ?)
+                ON CONFLICT (a, b) DO UPDATE SET
+                  friend_since = COALESCE(excluded.friend_since, friendships.friend_since),
+                  last_seen = excluded.last_seen
+                """, [(*_pair(p.steamid, fid), since, today) for fid, since in new.items()])
+
+
+def db_stats(conn: sqlite3.Connection) -> dict:
+    one = lambda q: conn.execute(q).fetchone()[0]
+    return {
+        "scans": one("SELECT COUNT(*) FROM scans"),
+        "scanned_accounts": one("SELECT COUNT(DISTINCT target) FROM scans"),
+        "accounts": one("SELECT COUNT(*) FROM accounts"),
+        "friendships": one("SELECT COUNT(*) FROM friendships"),
+    }
+
+
+def network_data(conn: sqlite3.Connection, include_all: bool = False) -> dict:
+    """Merge every stored scan into one graph.
+
+    Nodes: every scanned account (hub), every friend of a hub, and every banned
+    account that is friends with one of those (all of them with include_all).
+    Links: every stored friendship between included nodes."""
+    hubs_rows = conn.execute("""
+        SELECT s.target, s.started_at, s.depth, s.report FROM scans s
+        JOIN (SELECT target, MAX(id) AS id FROM scans GROUP BY target) latest
+          ON latest.id = s.id
+        ORDER BY s.started_at""").fetchall()
+    hub_info = {r[0]: {"scanned_at": r[1], "scan_depth": r[2], "report": r[3]} for r in hubs_rows}
+    hubs = set(hub_info)
+
+    adj: Dict[str, Dict[str, Optional[str]]] = {}
+    for a, b, since in conn.execute("SELECT a, b, friend_since FROM friendships"):
+        adj.setdefault(a, {})[b] = since
+        adj.setdefault(b, {})[a] = since
+
+    flagged = {r[0] for r in conn.execute(
+        "SELECT steamid FROM accounts WHERE vac_bans > 0 OR game_bans > 0 "
+        "OR economy_ban != 'none' OR community_banned = 1")}
+    friends = {f for h in hubs for f in adj.get(h, {})} - hubs
+    outer = set()
+    for f in friends | hubs:
+        for x in adj.get(f, {}):
+            if x not in hubs and x not in friends and (include_all or x in flagged):
+                outer.add(x)
+    include = hubs | friends | outer
+    degree = {sid: 0 if sid in hubs else 1 if sid in friends else 2 for sid in include}
+
+    accounts = {}
+    cols = ("steamid", "name", "visibility", "created", "vac_bans", "game_bans", "economy_ban",
+            "community_banned", "last_ban_date", "friends_list", "friend_count", "updated_at")
+    ids = list(include)
+    for i in range(0, len(ids), 900):  # stay under SQLite's bound-parameter limit
+        chunk = ids[i:i + 900]
+        q = f"SELECT {', '.join(cols)} FROM accounts WHERE steamid IN ({','.join('?' * len(chunk))})"
+        for row in conn.execute(q, chunk):
+            accounts[row[0]] = dict(zip(cols, row))
+
+    today = datetime.now(timezone.utc).date()
+    nodes = []
+    for sid in include:
+        a = accounts.get(sid, {"name": "", "vac_bans": 0, "game_bans": 0,
+                               "economy_ban": "none", "community_banned": 0})
+        last_ban = a.get("last_ban_date")
+        days = (today - datetime.strptime(last_ban, "%Y-%m-%d").date()).days if last_ban else None
+        hub_links = [(h, adj[sid][h]) for h in adj.get(sid, {}) if h in hubs] if degree[sid] == 1 else []
+        ban_after = None
+        if last_ban and hub_links and any(since for _, since in hub_links):
+            ban_after = any(since and last_ban > since for _, since in hub_links)
+        trade = a.get("economy_ban") or "none"
+        node = {
+            "id": sid, "name": a.get("name") or "", "degree": degree[sid],
+            "vac": a.get("vac_bans") or 0, "game": a.get("game_bans") or 0,
+            "trade": None if trade == "none" else trade,
+            "community": bool(a.get("community_banned")),
+            "days": days, "last_ban": last_ban,
+            "friend_since": hub_links[0][1] if len(hub_links) == 1 else None,
+            "ban_after": ban_after,
+            "visibility": a.get("visibility"), "created": a.get("created"),
+            "friends_list": a.get("friends_list") or "not checked",
+            "friend_count": a.get("friend_count"),
+            "updated": (a.get("updated_at") or "")[:10] or None,
+        }
+        node["any_ban"] = node["matched"] = bool(node["vac"] or node["game"] or node["trade"]
+                                                 or node["community"])
+        if sid in hub_info:
+            node.update(hub_info[sid])
+        nodes.append(node)
+
+    links = []
+    for a, nbrs in adj.items():
+        if a not in include:
+            continue
+        for b, since in nbrs.items():
+            if b not in include or not a < b:
+                continue
+            da, db_ = degree[a], degree[b]
+            if 0 in (da, db_):
+                kind = "friend"
+                src, dst = (a, b) if da <= db_ else (b, a)
+            elif da == 1 and db_ == 1:
+                kind, src, dst = "mutual", a, b
+            elif {da, db_} == {1, 2}:
+                kind = "fof"
+                src, dst = (a, b) if da == 1 else (b, a)
+            else:
+                kind, src, dst = "other", a, b
+            links.append({"source": src, "target": dst, "kind": kind, "friend_since": since})
+
+    return {
+        "format": HTML_FORMAT,
+        "tool": f"steamban {__version__}",
+        "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "network": True,
+        "hubs": [r[0] for r in hubs_rows],
+        "target_id": None,
+        "depth": 2,
+        "filter": {"types": list(BAN_TYPES), "match": "any", "default": True,
+                   "label": "all ban types"},
+        "show_all": include_all,
+        "summary": {
+            "hubs": len(hubs), "friends": len(friends),
+            "friends_matched": sum(1 for n in nodes if n["degree"] == 1 and n["any_ban"]),
+            "outer_matched": sum(1 for n in nodes if n["degree"] == 2 and n["any_ban"]),
+            **db_stats(conn),
+        },
+        "nodes": nodes,
+        "links": links,
+    }
+
+
+# --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
 
@@ -648,8 +1765,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         description="Check Steam profiles and their friends for VAC, game, trade and community bans.",
         epilog="With no ban-type flags every type is checked. "
                "Exit status: 0 no matches, 1 matches found, 2 error.")
-    ap.add_argument("targets", nargs="+",
-                    help="SteamID64, STEAM_0:X:Y, [U:1:N], vanity name, or profile URL")
+    ap.add_argument("targets", nargs="*",
+                    help="SteamID64, STEAM_0:X:Y, [U:1:N], vanity name, or profile URL "
+                         "(may be omitted with --db and --html to just rebuild the pages)")
     ap.add_argument("-d", "--depth", type=int, choices=(0, 1, 2), default=1,
                     help="0 = target only, 1 = + friends (default), 2 = + friends of friends")
     ap.add_argument("-a", "--all", action="store_true",
@@ -671,6 +1789,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "'all': every selected type")
     ap.add_argument("--json", metavar="FILE", help="write JSON results ('-' for stdout)")
     ap.add_argument("--csv", metavar="FILE", help="write CSV results ('-' for stdout)")
+    ap.add_argument("--html", metavar="DIR",
+                    help="store an interactive D3 network-graph report for each target in DIR "
+                         "and rebuild DIR/index.html listing every stored scan")
+    ap.add_argument("--d3-src", metavar="URL", default=D3_CDN,
+                    help="where report pages load D3 from (default: jsDelivr, pinned with SRI); "
+                         "e.g. a self-hosted copy for strict CSP or offline use")
+    ap.add_argument("--db", metavar="FILE",
+                    help="store results in a SQLite database; with --html, also build "
+                         "DIR/network.html merging every scan in the database")
     ap.add_argument("--key-file", metavar="PATH", help="file containing the Steam Web API key")
     ap.add_argument("--key", help="Steam Web API key (prefer --key-file or STEAM_API_KEY)")
     ap.add_argument("--workers", type=int, default=4,
@@ -682,12 +1809,17 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.json == "-" and args.csv == "-":
         ap.error("only one of --json/--csv can write to stdout")
+    if not args.targets and not (args.db and args.html):
+        ap.error("no targets given (targets can only be omitted with --db and --html, "
+                 "to rebuild the pages from the database)")
 
-    try:
-        api = SteamAPI(load_key(args))
-    except OSError as e:
-        print(f"error: can't read key file: {e}", file=sys.stderr)
-        return 2
+    api = None
+    if args.targets:
+        try:
+            api = SteamAPI(load_key(args))
+        except OSError as e:
+            print(f"error: can't read key file: {e}", file=sys.stderr)
+            return 2
 
     if args.by_friend and args.depth < 2:
         print("note: --by-friend only applies at --depth 2", file=sys.stderr)
@@ -695,6 +1827,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     st = Style(sys.stdout.isatty() and not args.no_color and "NO_COLOR" not in os.environ)
     print_report = "-" not in (args.json, args.csv)
     results: List[Tuple[str, Dict[str, Player]]] = []
+    scan_times: List[str] = []
     failed = False
 
     for raw in args.targets:
@@ -707,6 +1840,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     failed = True
                     continue
                 value = sid
+            started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             players = scan(api, value, args.depth, args.workers, args.quiet)
             for p in players.values():
                 p.matched = bf(p)
@@ -720,12 +1854,43 @@ def main(argv: Optional[List[str]] = None) -> int:
             failed = True
             continue
         results.append((value, players))
+        scan_times.append(started)
         if print_report:
             if len(results) > 1:
                 print()
             print(report(players, value, args.depth, args.all, st, bf, args.by_friend))
 
     try:
+        reports: List[Optional[str]] = [None] * len(results)
+        d3_sri = D3_CDN_SRI if args.d3_src == D3_CDN else None
+        if args.html:
+            write_assets(args.html)
+            for i, (target_id, players) in enumerate(results):
+                data = graph_data(players, target_id, args.depth, bf, args.all)
+                path = write_html_report(args.html, data, args.d3_src, d3_sri)
+                reports[i] = data["_basename"]
+                log(f"HTML report: {path}", args.quiet)
+        if args.db:
+            try:
+                conn = db_open(args.db)
+                for i, (target_id, players) in enumerate(results):
+                    db_store_scan(conn, players, target_id, args.depth, scan_times[i], reports[i])
+                st_ = db_stats(conn)
+                log(f"Database:    {args.db} ({st_['scanned_accounts']} scanned accounts, "
+                    f"{st_['accounts']:,} accounts, {st_['friendships']:,} friendships)", args.quiet)
+                if args.html:
+                    net_src = args.d3_src
+                    if "://" not in net_src and not net_src.startswith("/"):
+                        # --d3-src is relative to reports/; network.html sits one level up
+                        net_src = posixpath.normpath(posixpath.join("reports", net_src))
+                    path = write_network(args.html, network_data(conn), net_src, d3_sri)
+                    log(f"Network:     {path}", args.quiet)
+                conn.close()
+            except sqlite3.Error as e:
+                print(f"error: database: {e}", file=sys.stderr)
+                return 2
+        if args.html:
+            log(f"HTML index:  {rebuild_index(args.html)}", args.quiet)
         if args.json:
             write_out(args.json, to_json(results, args.all, bf))
         if args.csv:
@@ -734,7 +1899,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"error: can't write output: {e}", file=sys.stderr)
         return 2
 
-    log(f"{api.calls} API calls made", args.quiet)
+    if api:
+        log(f"{api.calls} API calls made", args.quiet)
     if failed and not results:
         return 2
     return 1 if any(p.matched for _, ps in results for p in ps.values()) else 0
