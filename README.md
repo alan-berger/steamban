@@ -9,7 +9,9 @@
 
 A command-line tool that checks a Steam Community profile, and its friends list if public, for **VAC bans**, **game bans**, **trade bans** and **community bans**. It can optionally go one level further and scan friends of friends.
 
-It uses the official Steam Web API, needs only the Python standard library, and is a single file.
+It uses the official Steam Web API, needs only the Python standard library, and is a single file. Results can also be saved as interactive D3 network-graph reports, with an index of every stored scan.
+
+![Network graph report](docs/report-graph.png)
 
 ## Features
 
@@ -19,6 +21,8 @@ It uses the official Steam Web API, needs only the Python standard library, and 
 - Flags friends whose most recent VAC/game ban came **after** the friendship began
 - At depth 2, shows which of the target's friends link to each flagged friend-of-friend, and with `--by-friend` groups them under each source friend
 - Produces coloured terminal tables, plus JSON and CSV export (to a file or stdout)
+- With `--html`, stores an interactive network-graph report for each scan, plus an index page linking to them all
+- With `--db`, keeps every scan in a SQLite database and builds a merged network graph across all of them, so scanning yourself and then a friend joins both networks through the people you share
 - Returns script-friendly exit codes, so it works in cron jobs and alerting pipelines
 - Batches API calls (100 accounts per request), throttles them globally, and retries on 429/5xx errors with backoff
 - Keeps the API key out of error messages and tracebacks
@@ -72,6 +76,12 @@ chmod +x steamban.py
 # Friends of friends grouped by which of the target's friends links them
 ./steamban.py --key-file ~/.config/steamban.key someone -d 2 --by-friend
 
+# Store an interactive network-graph report and update the results index
+./steamban.py --key-file ~/.config/steamban.key someone -d 2 --html ~/steamban-results
+
+# Also record the scan in a database and rebuild the merged network graph
+./steamban.py --key-file ~/.config/steamban.key someone -d 2 --html ~/steamban-results --db ~/.local/share/steamban.db
+
 # Accounts with BOTH a trade ban and a community ban
 ./steamban.py --key-file ~/.config/steamban.key someone --trade --community --match all
 
@@ -103,7 +113,7 @@ Friends with bans:
 
 | Option | Description |
 | --- | --- |
-| `targets` | One or more profiles: SteamID64, Steam2, Steam3, custom URL name or profile URL |
+| `targets` | One or more profiles: SteamID64, Steam2, Steam3, custom URL name or profile URL. Can be omitted with `--db` and `--html` to just rebuild the pages |
 | `-d`, `--depth {0,1,2}` | `0` target only, `1` plus friends (default), `2` plus friends of friends |
 | `-a`, `--all` | List and export every account, not just matching ones |
 | `-b`, `--by-friend` | At depth 2, group matching friends-of-friends under the target's friend(s) that link them |
@@ -114,6 +124,9 @@ Friends with bans:
 | `--match {any,all}` | `any` (default): at least one selected type; `all`: every selected type |
 | `--json FILE` | Write JSON results (`-` for stdout) |
 | `--csv FILE` | Write CSV results (`-` for stdout) |
+| `--html DIR` | Store an interactive D3 network-graph report for each target in `DIR`, and rebuild `DIR/index.html` |
+| `--d3-src URL` | Where report pages load D3 from (default: jsDelivr, pinned to 7.9.2 with SRI) |
+| `--db FILE` | Store results in a SQLite database; with `--html`, also build `DIR/network.html` from every scan in it |
 | `--key-file PATH` | File containing the API key |
 | `--key KEY` | API key on the command line (not recommended) |
 | `--workers N` | Parallel friend-list fetches at depth 2 (default 4) |
@@ -122,6 +135,101 @@ Friends with bans:
 | `-V`, `--version` | Show version |
 
 With no ban-type flags, every type is checked. In the tables, the selected types are coloured and any other bans on a matching account are dimmed, so you can still see them.
+
+## HTML reports
+
+```bash
+./steamban.py --key-file ~/.config/steamban.key someone -d 2 --html ~/steamban-results
+```
+
+Each run with `--html` adds a timestamped report for every target and regenerates the index from all the stored data. Older reports are kept, so you can compare scans of the same account over time.
+
+```
+steamban-results/
+├── index.html                                   every stored scan, newest first
+├── assets/                                      stylesheet and scripts, rewritten each run
+├── reports/76561197960287930-20261219T154015Z.html
+└── data/76561197960287930-20261219T154015Z.json raw graph data for that report
+```
+
+The index lists each scan by **SteamID64** and **display name** (both link to the report), along with the target's bans, the depth, the ban-type filter and the match counts. A filter box narrows the list by name or ID. The index is rebuilt from `data/*.json`, so you can delete a scan by removing its `.json` and `.html` files; the next run will update the index.
+
+### What a report shows
+
+- **Graph.** The target is at the centre, connected to each friend. At depth 2, matching friends-of-friends are connected to every friend who links to them, and links between the target's own friends are drawn faintly. Groups of friends who share contacts therefore form visible clusters.
+- **Colours** show the ban type (VAC, game, trade, community). Grey means no ban, or a ban type that isn't currently highlighted. A white ring means the account was banned after the friendship began.
+- **Size** shows the relationship: large for the target, medium for friends (bigger the more matching friends-of-friends they link to), small for friends-of-friends (bigger the more of the target's friends link to them).
+- **Controls.** Toggle which ban types are highlighted, hide unflagged accounts, friends-of-friends or mutual links, search by name or SteamID64, fit the graph to the view, and pause the layout.
+- **Interaction.** Hover a node for a summary. Click it to see its details, a Steam profile link and its connections (which friends it was reached through, or which friends-of-friends it links to); everything else is dimmed. Drag nodes to move them, scroll to zoom, and drag the background to pan.
+- **Table.** A sortable list of every highlighted account. Clicking a row selects that account in the graph.
+
+Reports include the target, all of its friends, and the friends-of-friends that match the ban-type filter (all of them with `--all`). At depth 2 a large account can produce several thousand nodes; the graph is drawn on a canvas, so that stays responsive.
+
+### Viewing and hosting
+
+Open `index.html` directly from disk, or serve the directory with any static web server. The pages never put Steam-supplied text into HTML (display names are inserted as plain text) and use no inline scripts or styles, so they work under a strict Content Security Policy. For example, with nginx:
+
+```nginx
+location /steamban/ {
+    alias /srv/steamban-results/;
+    auth_basic           "steamban";
+    auth_basic_user_file /etc/nginx/.htpasswd-steamban;
+    add_header Content-Security-Policy "default-src 'none'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" always;
+    add_header Referrer-Policy "no-referrer" always;
+}
+```
+
+D3 is loaded from jsDelivr and pinned with a Subresource Integrity hash. To self-host it instead, for offline use or to tighten `script-src` to `'self'`, download it into the assets folder. Files you add there are left alone. Then point reports at it (the path is relative to `reports/`):
+
+```bash
+curl -o ~/steamban-results/assets/d3.min.js https://cdn.jsdelivr.net/npm/d3@7.9.2/dist/d3.min.js
+./steamban.py ... --html ~/steamban-results --d3-src ../assets/d3.min.js
+```
+
+The `data/*.json` files store the graph (nodes and links) and are a different format from `--json` output.
+
+## Merged network (`--db`)
+
+Each report covers one scan. With `--db`, every scan is also recorded in a SQLite database (Python's built-in `sqlite3`, so still no dependencies). When `--html` is given as well, a merged `network.html` is built from the whole database and linked from the index.
+
+```bash
+DB=~/.local/share/steamban.db
+OUT=~/steamban-results
+
+./steamban.py --key-file ~/.config/steamban.key me       -d 2 --html $OUT --db $DB
+./steamban.py --key-file ~/.config/steamban.key a-friend -d 2 --html $OUT --db $DB
+
+# Rebuild the pages from the database without scanning (no API key needed)
+./steamban.py --html $OUT --db $DB
+```
+
+Accounts are matched by SteamID64, so scans join wherever they overlap. In the merged graph, every scanned account is a hub. Friends you share with a scanned friend sit between the two hubs, and that friend's own circle extends from their hub. Nodes and their side panels show which scanned accounts each friend belongs to, when each friendship started, and how many friends each hub shares with the others.
+
+To keep the graph readable, it includes:
+
+- every scanned account,
+- every friend of a scanned account,
+- every **banned** account that is friends with one of those.
+
+Unbanned friends-of-friends stay in the database but aren't drawn. All ban types are included regardless of the run's `--vac`/`--game`/... filter; use the checkboxes on the page to choose which are highlighted.
+
+### What the database stores
+
+The database holds the latest state only, not history:
+
+| Table | Contents |
+| --- | --- |
+| `scans` | Which account was scanned, when, at what depth, and which HTML report it produced |
+| `accounts` | Latest display name, profile visibility, ban state (with the last VAC/game ban stored as an absolute date), and friends-list status for every account seen |
+| `friendships` | One row per friendship (stored once per pair), with the friendship date and when it was last seen |
+
+Every public friends list fetched replaces that account's previous friendships, so someone who has since unfriended an account drops out of the graph. The scan filter (`--vac` etc.) doesn't affect what is stored: every account a scan sees is recorded.
+
+Each scan is one transaction, so an interrupted run leaves the database unchanged. Scans made before `--db` was used can't be imported, because the stored reports don't contain complete friends lists. Re-scan those accounts with `--db` instead.
+
+Data in the merged graph can come from scans days or weeks apart. Each node's panel shows "Data from" (when that account was last updated), and each scanned account shows when it was last scanned.
+
+**Keep the database file outside any directory you serve over the web.** It contains the full stored friendship graph, not just the pruned view in the pages.
 
 ## Understanding the output
 
@@ -189,7 +297,7 @@ A target with 300 friends costs about 10 calls at depth 1. At depth 2, the same 
 
 ## Responsible use
 
-This tool only reads data that Steam makes public. Ban status is a fact about an account, not proof of anything about the person who owns it: accounts get compromised, sold and shared. Please don't use it to harass anyone, and follow the [Steam Web API Terms of Use](https://steamcommunity.com/dev/apiterms).
+This tool only reads data that Steam makes public. Stored HTML reports still collect other people's SteamIDs, display names and ban status in one place, and the `--db` database builds up a picture of who is friends with whom over time. Keep both private (put authentication in front of the results directory if you serve it, and keep the database out of the web root) and out of version control. To remove everything stored, delete the database file and the results directory. Ban status is a fact about an account, not proof of anything about the person who owns it: accounts get compromised, sold and shared. Please don't use it to harass anyone, and follow the [Steam Web API Terms of Use](https://steamcommunity.com/dev/apiterms).
 
 ## Licence
 
