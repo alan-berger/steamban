@@ -1,0 +1,5 @@
+steamban-results/
+*.db
+*.db-journal
+*.key
+__pycache__/
