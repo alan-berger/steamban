@@ -17,6 +17,7 @@ It uses the official Steam Web API, needs only the Python standard library, and 
 - Scans to three depths: the target only, the target plus friends (default), or friends of friends as well
 - Filters by ban type (`--vac`, `--game`, `--trade`, `--community`), matching any or all of the selected types
 - Flags friends whose most recent VAC/game ban came **after** the friendship began
+- At depth 2, shows which of the target's friends link to each flagged friend-of-friend, and with `--by-friend` groups them under each source friend
 - Produces coloured terminal tables, plus JSON and CSV export (to a file or stdout)
 - Returns script-friendly exit codes, so it works in cron jobs and alerting pipelines
 - Batches API calls (100 accounts per request), throttles them globally, and retries on 429/5xx errors with backoff
@@ -68,6 +69,9 @@ chmod +x steamban.py
 # VAC or game bans, including friends of friends
 ./steamban.py --key-file ~/.config/steamban.key someone --vac --game -d 2
 
+# Friends of friends grouped by which of the target's friends links them
+./steamban.py --key-file ~/.config/steamban.key someone -d 2 --by-friend
+
 # Accounts with BOTH a trade ban and a community ban
 ./steamban.py --key-file ~/.config/steamban.key someone --trade --community --match all
 
@@ -102,6 +106,7 @@ Friends with bans:
 | `targets` | One or more profiles: SteamID64, Steam2, Steam3, custom URL name or profile URL |
 | `-d`, `--depth {0,1,2}` | `0` target only, `1` plus friends (default), `2` plus friends of friends |
 | `-a`, `--all` | List and export every account, not just matching ones |
+| `-b`, `--by-friend` | At depth 2, group matching friends-of-friends under the target's friend(s) that link them |
 | `--vac` | Filter: VAC bans |
 | `--game` | Filter: developer-issued game bans |
 | `--trade` | Filter: trade/economy bans (`banned` or `probation`) |
@@ -131,7 +136,22 @@ With no ban-type flags, every type is checked. In the tables, the selected types
 | **Last ban** | Days since the **most recent** VAC or game ban. Steam doesn't date earlier bans, or trade and community bans at all. |
 | **Friends since** | When the current friendship was created. It resets if the two accounts unfriend and re-add each other. |
 | **Ban after?** | `yes` if the most recent VAC/game ban came after the friendship began, `no` if the account was already banned when friended, and `-` if there is no dated ban. The comparison is accurate to the day. |
-| **Via** | (depth 2 only) How many of the target's friends link to this account. |
+| **Via (target's friends)** | (depth 2 only) How many of the target's friends link to this account, and their names, e.g. `2: PlayerOne, PlayerTwo`. Long lists are shortened with `+N`; the full list is in the JSON/CSV `via` and `via_names` fields. |
+
+### Grouping by source friend (`--by-friend`)
+
+At depth 2, `--by-friend` adds a section listing each of the target's friends who links to at least one matching friend-of-friend. Friends are ranked by how many matches they link to, with the share of their own friends list that represents and any bans they have themselves:
+
+```
+Friends-of-friends with bans, by source friend:
+  PlayerOne (76561198000000000): 2 (50% of their 4 friends)  [VAC x2]
+      76561198100000001  PlayerNine    VAC x1, last VAC/game ban 5 days ago (~2026-12-14)
+      76561198100000003  PlayerTen     Game x1, last VAC/game ban 200 days ago (~2026-06-02)
+  PlayerTwo (76561198000000002): 1 (33% of their 3 friends)
+      76561198100000001  PlayerNine    VAC x1, last VAC/game ban 5 days ago (~2026-12-14)
+```
+
+A friend-of-friend linked by several friends appears under each of them. Accounts that are also direct friends of the target are listed as friends, not friends-of-friends. The percentage is based on the source friend's whole friends list, including the target and any mutual friends.
 
 In the summary line, the per-type counts count **accounts**. One account can have several ban types, so the categories can add up to more than the total.
 
