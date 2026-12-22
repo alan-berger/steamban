@@ -158,10 +158,11 @@ The index lists each scan by **SteamID64** and **display name** (both link to th
 
 - **Graph.** The target is at the centre, connected to each friend. At depth 2, matching friends-of-friends are connected to every friend who links to them, and links between the target's own friends are drawn faintly. Groups of friends who share contacts therefore form visible clusters.
 - **Colours** show the ban type (VAC, game, trade, community). Grey means no ban, or a ban type that isn't currently highlighted. A white ring means the account was banned after the friendship began.
+- **Percentage inside a node** is the share of that account's own friends who have a highlighted ban, e.g. `12%` = 12% of their friends are flagged. It follows the ban-type checkboxes (tick only VAC to see the VAC-banned share). It's drawn at the same scale as the node, so it appears once you zoom in far enough to read it, and grows as you zoom further. It's only shown for accounts whose friends list was actually fetched: the target and, at depth 2, friends with public lists. For everyone else the full list isn't known, so there's no honest denominator.
 - **Size** shows the relationship: large for the target, medium for friends (bigger the more matching friends-of-friends they link to), small for friends-of-friends (bigger the more of the target's friends link to them).
 - **Controls.** Toggle which ban types are highlighted, hide unflagged accounts, friends-of-friends or mutual links, search by name or SteamID64, fit the graph to the view, and pause the layout.
 - **Interaction.** Hover a node for a summary. Click it to see its details, a Steam profile link and its connections (which friends it was reached through, or which friends-of-friends it links to); everything else is dimmed. Drag nodes to move them, scroll to zoom, and drag the background to pan.
-- **Table.** A sortable list of every highlighted account. Clicking a row selects that account in the graph.
+- **Table.** A sortable list of every highlighted account, including a "Friends flagged" column (share and count). Sorting by it finds the accounts with the most flagged friends. Clicking a row selects that account in the graph.
 
 Reports include the target, all of its friends, and the friends-of-friends that match the ban-type filter (all of them with `--all`). At depth 2 a large account can produce several thousand nodes; the graph is drawn on a canvas, so that stays responsive.
 
