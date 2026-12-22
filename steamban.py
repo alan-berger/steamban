@@ -47,7 +47,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 API_BASE = "https://api.steampowered.com"
 STEAMID64_BASE = 76561197960265728
@@ -656,6 +656,25 @@ def short_bans(p: Player) -> str:
     return ", ".join(parts) or "none"
 
 
+BAN_BITS = {"vac": 1, "game": 2, "trade": 4, "community": 8}
+
+
+def ban_mask(p: Player) -> int:
+    return sum(bit for t, bit in BAN_BITS.items() if p.has(t))
+
+
+def friend_stats(masks: Iterable[int], total: int) -> dict:
+    """Friends-list breakdown for the page: total friends, and how many have each
+    combination of ban types (bitmask -> count). Keeping the combinations lets the
+    page compute the share for whichever ban types are ticked without
+    double-counting accounts that have more than one."""
+    hist: Dict[str, int] = {}
+    for m in masks:
+        if m:
+            hist[str(m)] = hist.get(str(m), 0) + 1
+    return {"total": total, "masks": hist}
+
+
 def graph_node(p: Player) -> dict:
     return {
         "id": p.steamid,
@@ -699,6 +718,14 @@ def graph_data(players: Dict[str, Player], target_id: str, depth: int,
     links += [{"source": a, "target": b, "kind": "mutual"} for a, b in sorted(mutual_pairs)]
     deg1 = [p for p in players.values() if p.degree == 1]
     deg2 = [p for p in players.values() if p.degree == 2]
+    nodes = []
+    for p in include.values():
+        node = graph_node(p)
+        if p.friends_raw is not None:
+            node["friend_stats"] = friend_stats(
+                (ban_mask(players[fid]) for fid, _ in p.friends_raw if fid in players),
+                len(p.friends_raw))
+        nodes.append(node)
     return {
         "format": HTML_FORMAT,
         "tool": f"steamban {__version__}",
@@ -719,7 +746,7 @@ def graph_data(players: Dict[str, Player], target_id: str, depth: int,
             "fof_total": len(deg2),
             "fof_matched": sum(1 for p in deg2 if p.matched),
         },
-        "nodes": [graph_node(p) for p in include.values()],
+        "nodes": nodes,
         "links": links,
     }
 
@@ -785,6 +812,7 @@ def _graph_page(title: str, header: str, data: dict, prefix: str,
       <span><i class="dot otherban"></i>Other ban</span>
       <span><i class="dot clean"></i>No ban</span>
       <span><i class="dot ring"></i>Banned after friending</span>
+      <span>% = share of their friends flagged (zoom in)</span>
       <span class="muted">Large = {'scanned account' if data.get('network') else 'target'}, medium = friend, small = friend-of-friend</span>
     </div>
   </section>
@@ -1122,6 +1150,24 @@ ASSET_GRAPH_JS = r"""
   };
   const $ = id => document.getElementById(id);
   const hit = n => n.types.some(t => state.active.has(t));
+  const BIT = { vac: 1, game: 2, trade: 4, community: 8 };
+  // Share of a node's friends with any of the ticked ban types (only for accounts
+  // whose friends list was fetched). Recomputed whenever the checkboxes change.
+  function updateShares() {
+    let mask = 0;
+    for (const t of state.active) mask |= BIT[t];
+    for (const n of nodes) {
+      const fs = n.friend_stats;
+      if (!fs || !fs.total) { n.share = null; n.shareText = ""; continue; }
+      let c = 0;
+      for (const [m, count] of Object.entries(fs.masks)) if (Number(m) & mask) c += count;
+      const pct = 100 * c / fs.total;
+      n.share = { count: c, total: fs.total, pct };
+      n.shareText = c === 0 ? "0%" : pct < 1 ? "<1%" : Math.round(pct) + "%";
+    }
+  }
+  const shareLine = n => n.share
+    ? `${n.share.count} of ${n.share.total} friends flagged (${n.shareText})` : null;
   for (const t of TYPES) {
     const cb = $("type-" + t);
     cb.checked = state.active.has(t);
@@ -1223,12 +1269,14 @@ ASSET_GRAPH_JS = r"""
     const n = nodeAt(mx, my);
     if (n !== state.hover) { state.hover = n; draw(); }
     if (!n) { tooltip.hidden = true; return; }
-    tooltip.replaceChildren(
+    tooltip.replaceChildren(...[
       el("b", { text: n.name || "(no name)" }),
       el("div", { class: "mono muted", text: n.id }),
       el("div", { text: `${REL[n.degree]} · ${banText(n)}` }),
+      n.share ? el("div", { text: shareLine(n) }) : null,
       n.degree === 2 ? el("div", { class: "muted", text: `via ${n.via.map(v => v.name || v.id).join(", ")}` }) : null,
-      MULTI && n.degree === 1 ? el("div", { class: "muted", text: `friend of ${n.hubLinks.map(x => x.hub.name || x.hub.id).join(", ")}` }) : null);
+      MULTI && n.degree === 1 ? el("div", { class: "muted", text: `friend of ${n.hubLinks.map(x => x.hub.name || x.hub.id).join(", ")}` }) : null,
+    ].filter(Boolean));  // replaceChildren() would print a literal "null" otherwise
     tooltip.hidden = false;
     const tw = tooltip.offsetWidth, th = tooltip.offsetHeight;
     tooltip.style.left = Math.min(mx + 14, width - tw - 6) + "px";
@@ -1313,6 +1361,21 @@ ASSET_GRAPH_JS = r"""
       }
     }
 
+    // Percentage of each node's friends that are flagged, drawn inside the node in
+    // graph units so it scales with zoom. Hidden below ~7px on screen.
+    ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.lineJoin = "round";
+    for (const n of order) {
+      if (!n.shareText) continue;
+      const fsz = Math.min(n.r * 0.9, (2 * n.r * 0.86) / (0.58 * n.shareText.length));
+      if (fsz * k < 7) continue;
+      ctx.globalAlpha = focus(n) ? 1 : 0.15;
+      ctx.font = `700 ${fsz}px system-ui, sans-serif`;
+      ctx.lineWidth = fsz * 0.14; ctx.strokeStyle = "rgba(0,0,0,0.55)";
+      ctx.strokeText(n.shareText, n.x, n.y + fsz * 0.04);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(n.shareText, n.x, n.y + fsz * 0.04);
+    }
+
     // labels: target always; selection and neighbours; flagged nodes when zoomed in
     ctx.globalAlpha = 1;
     ctx.font = `${12 / k}px system-ui, sans-serif`;
@@ -1393,6 +1456,7 @@ ASSET_GRAPH_JS = r"""
     const dl = el("dl");
     const row = (k, v) => { if (v != null && v !== "") dl.append(el("dt", { text: k }), el("dd", { text: String(v) })); };
     row("Relation", REL[n.degree]);
+    if (n.share) row("Friends flagged", `${n.share.count} of ${n.share.total} (${n.shareText})`);
     row("Profile", n.visibility);
     row("Created", n.created);
     if (n.days != null) row("Last VAC/game ban", `${n.days} days ago (~${n.last_ban})`);
@@ -1440,6 +1504,7 @@ ASSET_GRAPH_JS = r"""
     { key: "days", label: "Last ban", get: n => n.days != null ? n.days + "d" : "-", sort: n => n.days != null ? n.days : 1e9 },
     { key: "since", label: "Friends since", get: n => n.friend_since || (n.hubLinks.length > 1 ? `${n.hubLinks.length} hubs` : "-"), sort: n => n.friend_since || "~" },
     { key: "after", label: "Ban after?", get: n => n.degree === 1 ? yesNo(n.ban_after) : "-", sort: n => n.ban_after ? 0 : n.ban_after === false ? 1 : 2 },
+    { key: "share", label: "Friends flagged", get: n => n.share ? `${n.shareText} (${n.share.count}/${n.share.total})` : "-", sort: n => n.share ? -n.share.pct : 1 },
     { key: "links", label: "Links", get: n => n.degree === 2 ? `via ${n.via.length}` : n.degree === 1 ? `${n.fofs.length} fof` : "-", sort: n => -(n.via.length + n.fofs.length) },
   ];
   const thead = document.querySelector("#accounts thead");
@@ -1493,7 +1558,7 @@ ASSET_GRAPH_JS = r"""
   });
   $("search").addEventListener("input", e => e.target.setCustomValidity(""));
 
-  function refresh() { computeVisible(); buildTable(); renderPanel(state.selected); draw(); }
+  function refresh() { updateShares(); computeVisible(); buildTable(); renderPanel(state.selected); draw(); }
 
   // ---- go -------------------------------------------------------------------
   new ResizeObserver(resize).observe(canvas);
@@ -1647,9 +1712,14 @@ def network_data(conn: sqlite3.Connection, include_all: bool = False) -> dict:
         adj.setdefault(a, {})[b] = since
         adj.setdefault(b, {})[a] = since
 
-    flagged = {r[0] for r in conn.execute(
-        "SELECT steamid FROM accounts WHERE vac_bans > 0 OR game_bans > 0 "
-        "OR economy_ban != 'none' OR community_banned = 1")}
+    masks: Dict[str, int] = {}
+    for sid, vac, game, econ, comm in conn.execute(
+            "SELECT steamid, vac_bans, game_bans, economy_ban, community_banned FROM accounts "
+            "WHERE vac_bans > 0 OR game_bans > 0 OR economy_ban != 'none' OR community_banned = 1"):
+        masks[sid] = ((BAN_BITS["vac"] if vac else 0) | (BAN_BITS["game"] if game else 0)
+                      | (BAN_BITS["trade"] if econ and econ != "none" else 0)
+                      | (BAN_BITS["community"] if comm else 0))
+    flagged = set(masks)
     friends = {f for h in hubs for f in adj.get(h, {})} - hubs
     outer = set()
     for f in friends | hubs:
@@ -1698,6 +1768,11 @@ def network_data(conn: sqlite3.Connection, include_all: bool = False) -> dict:
                                                  or node["community"])
         if sid in hub_info:
             node.update(hub_info[sid])
+        # Only for accounts whose own list was fetched; for the rest we only know
+        # the friendships that other people's lists happened to reveal.
+        if a.get("friends_list") == "public":
+            nbrs = adj.get(sid, {})
+            node["friend_stats"] = friend_stats((masks.get(x, 0) for x in nbrs), len(nbrs))
         nodes.append(node)
 
     links = []
@@ -1809,6 +1884,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.json == "-" and args.csv == "-":
         ap.error("only one of --json/--csv can write to stdout")
+    # Expand ~ ourselves: systemd ExecStart and some cron setups pass it through literally.
+    for attr in ("html", "db", "key_file"):
+        if getattr(args, attr):
+            setattr(args, attr, os.path.expanduser(getattr(args, attr)))
     if not args.targets and not (args.db and args.html):
         ap.error("no targets given (targets can only be omitted with --db and --html, "
                  "to rebuild the pages from the database)")
