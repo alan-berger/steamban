@@ -22,6 +22,7 @@ It uses the official Steam Web API, needs only the Python standard library, and 
 - At depth 2, shows which of the target's friends link to each flagged friend-of-friend, and with `--by-friend` groups them under each source friend
 - Produces coloured terminal tables, plus JSON and CSV export (to a file or stdout)
 - With `--html`, stores an interactive network-graph report for each scan, plus an index page linking to them all
+- `steamban-monitor.py` re-scans everything in the database from cron and sends an ntfy alert with ban counts and any new VAC bans since the last run
 - With `--db`, keeps every scan in a SQLite database and builds a merged network graph across all of them, so scanning yourself and then a friend joins both networks through the people you share
 - Returns script-friendly exit codes, so it works in cron jobs and alerting pipelines
 - Batches API calls (100 accounts per request), throttles them globally, and retries on 429/5xx errors with backoff
@@ -231,6 +232,87 @@ Each scan is one transaction, so an interrupted run leaves the database unchange
 Data in the merged graph can come from scans days or weeks apart. Each node's panel shows "Data from" (when that account was last updated), and each scanned account shows when it was last scanned.
 
 **Keep the database file outside any directory you serve over the web.** It contains the full stored friendship graph, not just the pruned view in the pages.
+
+## Monitoring and alerts (`steamban-monitor.py`)
+
+`steamban-monitor.py` is a companion script for cron. It re-scans every account in a `--db` database with fresh API calls and sends one [ntfy](https://ntfy.sh) notification summarising flagged accounts. Bans that have appeared since the previous run are called out separately. It needs `steamban.py` in the same directory.
+
+It assumes the **first account ever scanned into the database is you**, and every other scanned account is one of your direct friends. So set it up by scanning yourself first, then any friends you want to keep an eye on:
+
+```bash
+./steamban.py --key-file ~/.config/steamban.key me       -d 2 --db ~/.local/share/steamban.db
+./steamban.py --key-file ~/.config/steamban.key a-friend -d 2 --db ~/.local/share/steamban.db
+```
+
+Then run the monitor, by hand first with `--dry-run` to see the message:
+
+```bash
+./steamban-monitor.py --db ~/.local/share/steamban.db --key-file ~/.config/steamban.key \
+  --ntfy https://ntfy.example.com/steamban --ntfy-token-file ~/.config/ntfy.token --dry-run
+```
+
+### What the notification contains
+
+```
+Title: steamban: 3 new VAC bans (2 among your friends)
+
+Your friends: 23 of 300 flagged
+  VAC 14 · Game 8 · Trade 1 · Community 0
+Friends of friends: 504 of 5,286 flagged
+  VAC 307 · Game 132 · Trade 65 · Community 31
+Scanned friends (21):
+  MyFriend: 3 of 264 friends flagged
+    VAC 2 · Game 1 · Trade 0 · Community 0
+  No flagged friends: 8 - PlayerA (24), PlayerB (12), PlayerC (10), PlayerD (9) +4
+  Friends list private: 12 - PlayerE, PlayerF, PlayerG, PlayerH +8
+
+NEW VAC BANS since 2026-12-22 (3):
+  PlayerOne (76561198000000000) - your friend since 2023-04-06, VAC x1
+  PlayerTwo (76561198000000042) - your friend since 2020-08-25, VAC x2
+  PlayerSix (76561198000010000) - friend of PlayerTen, PlayerNine, VAC x1
+Other new bans: game 1
+
+2 accounts re-scanned, 662 API calls.
+```
+
+- **Counts** cover your friends, your friends' friends (as far as public friends lists reveal them), and each scanned friend's own friends. Each is broken down by ban type, and an account with several ban types counts once in "flagged".
+- **Scanned friends** with flagged friends get a full breakdown. The rest are summarised in two lines, so the notification stays readable with many scanned friends: those with no flagged friends (with their friend counts), and those whose friends list is private. A private list can't be counted, because the only friendships known for that account are ones seen in other people's lists.
+- **New VAC bans** cover accounts that gained a first VAC ban or an additional one since the last run, anywhere within two friendships of a scanned account. Each one is labelled with how it connects to you. Up to 15 are listed, then a "+N more" line.
+- **Other new bans** gives counts for new game bans, new trade bans and new community bans.
+- **Priority:** high (4) if a new VAC ban is one of your direct friends; default (3) for other new bans; low (2) when nothing is new. Tapping the notification opens `--click`, e.g. your `network.html`.
+
+"New" means compared with the ban state saved at the end of the previous monitor run. The first run compares against your last manual scan instead. Accounts seen for the first time only count as newly VAC-banned if Steam dates their ban on or after that point. Trade and community bans carry no date, so those are only reported as new for accounts that were already known.
+
+The saved state is only updated **after** the notification is delivered. If ntfy is unreachable, the run exits with status 2 and the same new bans are reported again next time. If every re-scan fails (Steam down, bad key), the monitor sends a "monitor run failed" alert, and changes nothing.
+
+### Options
+
+| Option | Description |
+| --- | --- |
+| `--db FILE` | The steamban database (required) |
+| `--ntfy URL` | Full ntfy topic URL (required unless `--dry-run`) |
+| `--ntfy-token-file PATH` | ntfy access token file (or set `NTFY_TOKEN`) |
+| `--click URL` | URL opened when the notification is tapped |
+| `--notify {always,new-bans,new-vac}` | Send every run (default), only when anything new is banned, or only for new VAC bans. Failures are always sent |
+| `--key-file`, `--key` | Steam Web API key, as for `steamban.py` (or set `STEAM_API_KEY`) |
+| `-d`, `--depth {1,2}` | Re-scan depth (default 2) |
+| `--html DIR` | Also rebuild `DIR/network.html` and `DIR/index.html` |
+| `--reports` | With `--html`, also write a per-scan report for each account re-scanned (off by default, to keep the index from filling with one report per run) |
+| `--dry-run` | Print the message instead of sending it; don't update the saved state |
+| `--no-refresh` | Report on stored data without re-scanning (no API calls, saved state not updated) |
+
+Exit status: `0` no new VAC bans, `1` new VAC bans, `2` error.
+
+### Scheduling
+
+Use absolute paths, because cron doesn't run your shell profile:
+
+```cron
+# Daily at 06:17
+17 6 * * * /usr/bin/python3 /opt/steamban/steamban-monitor.py --db /home/alan/.local/share/steamban.db --key-file /home/alan/.config/steamban.key --ntfy https://ntfy.example.com/steamban --ntfy-token-file /home/alan/.config/ntfy.token --html /opt/website/webroot/vs/steamban-results --click https://example.com/vs/steamban-results/network.html -q
+```
+
+Runs can't overlap. A lock file next to the database makes a second run exit if the previous one is still going. A depth-2 re-scan costs roughly one API call per public friends list plus a few per hundred accounts, so a few hundred to a couple of thousand calls per run. Even several runs a day stay far inside Steam's 100,000 calls a day.
 
 ## Understanding the output
 
